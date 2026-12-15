@@ -91,7 +91,14 @@ fn step_for(scale: f64) -> u32 {
 pub fn plan_layout(info: &DeviceInfo, keep_scale: Option<f64>) -> Layout {
     let long = info.width.max(info.height).max(2) as f64;
     let short = info.width.min(info.height).max(2) as f64;
-    let k = 1.0f64.min(MAX_EDGE / long).min((MAX_PIXELS / (long * short)).sqrt());
+    // SIDESCREEN_MAX_MPIXELS (e.g. 1.0) lowers the pixel budget, to test whether a
+    // device's decoder or the network is what makes the picture lag.
+    let max_pixels = std::env::var("SIDESCREEN_MAX_MPIXELS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|m| *m >= 0.2)
+        .map_or(MAX_PIXELS, |m| m * 1_000_000.0);
+    let k = 1.0f64.min(MAX_EDGE / long).min((max_pixels / (long * short)).sqrt());
     let (pl, ps) = (long * k, short * k);
     let natural = info.dpr.max(1.0) * k;
     let scale = keep_scale.unwrap_or_else(|| {
@@ -282,23 +289,17 @@ impl Streamer {
         {
             let backend = backend.clone();
             std::thread::spawn(move || {
-                // Mutter creates its virtual touch device lazily and drops the very
-                // first touch of a session, which would swallow the user's first
-                // tap. Spend that touch now on the monitor's top-left corner, which
-                // is empty because the monitor has only just been created.
-                let _ = backend.inject(display, &InputEvent::TouchDown { slot: 0, x: 0.0, y: 0.0 });
-                let _ = backend.inject(display, &InputEvent::TouchUp { slot: 0 });
+                backend.session_ready(display);
 
-                // After the pointer stops, send its position again a few times:
-                // Mutter does not always draw a frame for the very last cursor move,
-                // which would leave the cursor drawn at a stale spot. The middle
-                // send is one logical pixel off so it counts as a real change.
+                // After the pointer stops, some compositors need its position sent
+                // again (see `DisplayBackend::pointer_settle_ms`). The middle send is
+                // one pixel off so it counts as a real change.
+                let settle = backend.pointer_settle_ms();
                 let mut resend: Option<(InputEvent, u8)> = None;
-                const SETTLE_MS: [u64; 3] = [30, 70, 150];
                 loop {
                     let first = match resend.take() {
                         Some((last, step)) => {
-                            match input_rx.recv_timeout(Duration::from_millis(SETTLE_MS[step as usize])) {
+                            match input_rx.recv_timeout(Duration::from_millis(settle[step as usize])) {
                                 Ok(ev) => ev,
                                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                                     let ev = match (&last, step) {
@@ -306,7 +307,7 @@ impl Streamer {
                                         _ => last.clone(),
                                     };
                                     let _ = backend.inject(display, &ev);
-                                    if (step as usize) + 1 < SETTLE_MS.len() {
+                                    if (step as usize) + 1 < settle.len() {
                                         resend = Some((last, step + 1));
                                     }
                                     continue;
@@ -325,7 +326,7 @@ impl Streamer {
                         if let Err(e) = backend.inject(display, &ev) {
                             tracing::warn!("input not delivered: {e:#}");
                         }
-                        resend = matches!(ev, InputEvent::PointerMove { .. }).then(|| (ev.clone(), 0));
+                        resend = (matches!(ev, InputEvent::PointerMove { .. }) && !settle.is_empty()).then(|| (ev.clone(), 0));
                     }
                 }
             });

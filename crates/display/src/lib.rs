@@ -65,4 +65,13 @@ pub trait DisplayBackend: Send + Sync {
     fn destroy(&self, id: DisplayId) -> anyhow::Result<()>;
     /// Inject input so it lands on this specific monitor.
     fn inject(&self, id: DisplayId, event: &InputEvent) -> anyhow::Result<()>;
+    /// Called once, on the input thread, when the display's stream is running and
+    /// input is about to be accepted. For backends that need to warm up input.
+    fn session_ready(&self, _id: DisplayId) {}
+    /// Delays (ms) after the pointer stops at which its position is sent again.
+    /// Empty (the default) means never. Only for compositors that sometimes fail
+    /// to redraw the cursor after the last move.
+    fn pointer_settle_ms(&self) -> &'static [u64] {
+        &[]
+    }
 }

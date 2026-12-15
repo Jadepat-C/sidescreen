@@ -72,8 +72,16 @@ struct Touches {
     initialised: bool,
     /// Touch injection unavailable: emulate with the mouse instead.
     use_mouse: bool,
-    /// slot -> screen position of every finger currently down
-    down: HashMap<u32, POINT>,
+    /// (display, slot) -> (pointer id, screen position) of every finger down, on every
+    /// device. Pointer ids come from one shared pool because Windows sees a single
+    /// touch digitizer no matter how many phones and tablets are connected.
+    down: HashMap<(DisplayId, u32), (u32, POINT)>,
+}
+
+impl Touches {
+    fn free_pointer_id(&self) -> Option<u32> {
+        (0..MAX_TOUCHES).find(|id| !self.down.values().any(|(used, _)| used == id))
+    }
 }
 
 pub struct WindowsBackend {
@@ -358,14 +366,14 @@ fn move_mouse_to(p: POINT) -> Result<()> {
     mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, nx, ny, 0)
 }
 
-fn touch_frame(down: &HashMap<u32, POINT>, changed: u32, flag: POINTER_FLAGS) -> Vec<POINTER_TOUCH_INFO> {
+fn touch_frame(down: &HashMap<(DisplayId, u32), (u32, POINT)>, changed: (DisplayId, u32), flag: POINTER_FLAGS) -> Vec<POINTER_TOUCH_INFO> {
     down.iter()
-        .map(|(slot, p)| {
+        .map(|(key, (pointer_id, p))| {
             let mut info = POINTER_TOUCH_INFO::default();
             info.pointerInfo = POINTER_INFO {
                 pointerType: PT_TOUCH,
-                pointerId: *slot,
-                pointerFlags: if *slot == changed { flag } else { POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT },
+                pointerId: *pointer_id,
+                pointerFlags: if *key == changed { flag } else { POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT },
                 ptPixelLocation: *p,
                 ..Default::default()
             };
@@ -423,6 +431,11 @@ impl DisplayBackend for WindowsBackend {
 
     fn destroy(&self, id: DisplayId) -> Result<()> {
         let Some(c) = self.claimed.lock().unwrap().remove(&id) else { return Ok(()) };
+        // Lift any finger this device still has down, or Windows keeps a stuck contact.
+        let held: Vec<u32> = self.touches.lock().unwrap().down.keys().filter(|(d, _)| *d == id).map(|(_, slot)| *slot).collect();
+        for slot in held {
+            let _ = self.touch(id, slot, None, POINTER_FLAG_UP);
+        }
         // A zero-size mode detaches the display from the desktop.
         let mut dm = new_devmode();
         dm.dmPelsWidth = 0;
@@ -496,17 +509,32 @@ impl WindowsBackend {
             };
         }
 
+        let key = (id, slot);
+        let is_down = flag.0 & POINTER_FLAG_DOWN.0 != 0;
         match point {
-            Some(p) => {
-                t.down.insert(slot, p);
+            Some(p) if is_down => {
+                // A finger that is already down (a repeated DOWN) is treated as a move.
+                if let Some(entry) = t.down.get_mut(&key) {
+                    entry.1 = p;
+                } else {
+                    let Some(pointer_id) = t.free_pointer_id() else {
+                        tracing::warn!("more than {MAX_TOUCHES} fingers down across all devices; ignoring one");
+                        return Ok(());
+                    };
+                    t.down.insert(key, (pointer_id, p));
+                }
             }
-            None if !t.down.contains_key(&slot) => return Ok(()),
+            Some(p) => match t.down.get_mut(&key) {
+                Some(entry) => entry.1 = p,
+                None => return Ok(()), // a move for a finger that is not down
+            },
+            None if !t.down.contains_key(&key) => return Ok(()),
             None => {}
         }
-        let frame = touch_frame(&t.down, slot, flag);
+        let frame = touch_frame(&t.down, key, flag);
         let result = unsafe { InjectTouchInput(&frame) };
         if at.is_none() {
-            t.down.remove(&slot);
+            t.down.remove(&key);
         }
         result.map_err(|e| anyhow!("InjectTouchInput failed: {e}"))
     }

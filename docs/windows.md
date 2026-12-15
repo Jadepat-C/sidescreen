@@ -32,7 +32,21 @@ fix things on first contact.
   the mouse.
 * Release: the display is detached again when the device leaves.
 
+## Before it will work
+
+* **Windows Firewall** blocks inbound connections by default. Allow
+  `sidescreen` on Private networks (TCP 3070 for the page, plus the WebRTC UDP
+  ports) or the phone will not even load the page.
+* **Driver resolution list.** The size to add is the one in Sidescreen's
+  "has no WxH mode" warning. It is the planned stream size, which is the
+  device's screen scaled to the encoder budget, not its native resolution.
+
 ## Known gaps
+
+* **A crash leaves the virtual monitor attached.** Display changes are saved
+  with `CDS_UPDATEREGISTRY`, so if the host dies the monitor stays in the
+  desktop, even across reboots, until you disable it in Settings > Display.
+  Linux behaves the opposite way (the monitor disappears when the host dies).
 
 * No per-monitor scale control. Set the scale once in Settings > Display;
   Windows remembers it for the virtual monitor.

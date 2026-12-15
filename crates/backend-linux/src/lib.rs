@@ -474,6 +474,19 @@ impl DisplayBackend for LinuxBackend {
         Ok(())
     }
 
+    fn session_ready(&self, id: DisplayId) {
+        // Mutter creates its virtual touch device lazily and drops the very first
+        // touch of a session, which would swallow the user's first tap. Spend that
+        // touch on the monitor's top-left corner, which is empty on a new monitor.
+        let _ = self.inject(id, &InputEvent::TouchDown { slot: 0, x: 0.0, y: 0.0 });
+        let _ = self.inject(id, &InputEvent::TouchUp { slot: 0 });
+    }
+
+    fn pointer_settle_ms(&self) -> &'static [u64] {
+        // Mutter does not always draw a frame for the last cursor move.
+        &[30, 70, 150]
+    }
+
     fn inject(&self, id: DisplayId, event: &InputEvent) -> Result<()> {
         let handle = self.sessions.lock().unwrap().get(&id).cloned().ok_or_else(|| anyhow!("unknown display"))?;
         let Some(rd) = &handle.remote else { bail!("input is not available for this monitor") };
