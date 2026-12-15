@@ -2,6 +2,7 @@
 name = "sidescreen-backend-windows"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 sidescreen-display = { path = "../display" }
