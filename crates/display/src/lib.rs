@@ -39,6 +39,8 @@ pub enum InputEvent {
 pub enum FrameSource {
     /// Linux: a PipeWire node (consumer picks the size via caps).
     PipeWire { node_id: u32 },
+    /// Windows: an `HMONITOR`, captured with Direct3D 11 desktop duplication.
+    Windows { monitor_handle: u64, device_name: String },
 }
 
 #[derive(Clone, Debug)]

@@ -215,7 +215,18 @@ fn make_backend() -> Option<Arc<dyn DisplayBackend>> {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn make_backend() -> Option<Arc<dyn DisplayBackend>> {
+    match sidescreen_backend_windows::WindowsBackend::new() {
+        Ok(b) => Some(Arc::new(b)),
+        Err(e) => {
+            tracing::warn!("no display backend, pairing only: {e:#}");
+            None
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn make_backend() -> Option<Arc<dyn DisplayBackend>> {
     tracing::warn!("no display backend for this OS yet, pairing only");
     None

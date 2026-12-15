@@ -1,7 +1,7 @@
 //! One streaming session = one virtual monitor + one GStreamer pipeline +
 //! one WebRTC peer connection to the paired device.
 //!
-//! pipewiresrc -> size filter -> x264 (zero latency) -> RTP -> webrtcbin
+//! pipewiresrc (Linux) / d3d11screencapturesrc (Windows) -> size filter -> x264 (zero latency) -> RTP -> webrtcbin
 //!
 //! The host is the WebRTC offerer. The offer and ICE candidates travel over the
 //! device's existing WebSocket (see `ServerMsg`).
@@ -213,6 +213,16 @@ impl Streamer {
                 // repeated frame aliases a PipeWire buffer that is already being
                 // overwritten, which shows stale or half-updated content.
                 format!("pipewiresrc path={node_id} do-timestamp=true keepalive-time=250 always-copy=true")
+            }
+            FrameSource::Windows { monitor_handle, .. } => {
+                // Direct3D desktop duplication of the virtual monitor. d3d11convert does the
+                // scaling on the GPU, d3d11download brings the frame into system memory for x264.
+                // Desktop duplication only delivers a frame when something changes, so the
+                // frame-rate cap also makes it repeat the last one on a static screen.
+                format!(
+                    "d3d11screencapturesrc monitor-handle={monitor_handle} show-cursor=true \
+                     ! d3d11convert ! d3d11download ! video/x-raw,framerate=60/1"
+                )
             }
         };
         let desc = format!(
@@ -525,7 +535,8 @@ impl Streamer {
 
 pub fn init() -> Result<()> {
     gst::init().map_err(|e| anyhow!("GStreamer failed to initialise: {e}"))?;
-    for needed in ["pipewiresrc", "x264enc", "webrtcbin", "rtph264pay", "h264parse", "videoconvert"] {
+    let capture = if cfg!(windows) { "d3d11screencapturesrc" } else { "pipewiresrc" };
+    for needed in [capture, "x264enc", "webrtcbin", "rtph264pay", "h264parse", "videoconvert"] {
         if gst::ElementFactory::find(needed).is_none() {
             bail!("GStreamer element '{needed}' is missing; install the matching gstreamer1 plugin package");
         }

@@ -27,3 +27,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 sidescreen-backend-linux = { path = "../backend-linux" }
+
+[target.'cfg(windows)'.dependencies]
+sidescreen-backend-windows = { path = "../backend-windows" }
