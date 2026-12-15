@@ -1,0 +1,10 @@
+[package]
+name = "sidescreen-backend-linux"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+sidescreen-display = { path = "../display" }
+anyhow = "1"
+tracing = "0.1"
+zbus = "5"

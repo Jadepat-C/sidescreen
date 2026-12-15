@@ -4,9 +4,8 @@
 //! ScreenCast/RemoteDesktop, `backend-windows` via an indirect display driver
 //! + DXGI capture). The host only talks to this trait.
 //!
-//! The frame source (PipeWire node / DXGI texture feed) is intentionally not
-//! part of the trait yet: it depends on how the GStreamer pipeline is wired
-//! and will be added in the streaming milestone.
+//! `create` returns a [`FrameSource`] that the host's GStreamer pipeline
+//! turns into video.
 
 use serde::{Deserialize, Serialize};
 
@@ -34,10 +33,23 @@ pub enum InputEvent {
     TouchUp { slot: u32 },
 }
 
+/// Where the host reads this monitor's pixels from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FrameSource {
+    /// Linux: a PipeWire node (consumer picks the size via caps).
+    PipeWire { node_id: u32 },
+}
+
+#[derive(Clone, Debug)]
+pub struct CreatedDisplay {
+    pub id: DisplayId,
+    pub source: FrameSource,
+}
+
 pub trait DisplayBackend: Send + Sync {
     /// Create a new virtual monitor. It must appear in the OS display settings
     /// as a real extended monitor.
-    fn create(&self, spec: &DisplaySpec) -> anyhow::Result<DisplayId>;
+    fn create(&self, spec: &DisplaySpec) -> anyhow::Result<CreatedDisplay>;
     /// Change the monitor's resolution (device rotated / resized).
     fn resize(&self, id: DisplayId, width: u32, height: u32) -> anyhow::Result<()>;
     fn destroy(&self, id: DisplayId) -> anyhow::Result<()>;

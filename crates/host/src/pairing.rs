@@ -35,6 +35,11 @@ pub enum ServerMsg {
         code: Option<String>,
         token: Option<String>,
     },
+    /// WebRTC offer from the host.
+    Offer { sdp: String },
+    /// Host ICE candidate.
+    Ice { mline: u32, candidate: String },
+    Error { message: String },
 }
 
 /// What the admin UI sees. Never includes the code or token.
@@ -125,6 +130,12 @@ impl Registry {
 
     pub fn remove(&mut self, id: u64) {
         self.live.remove(&id);
+    }
+
+    /// The device's current info, but only if it has been paired. Streaming
+    /// must never start for a device that has not been approved on the PC.
+    pub fn paired_info(&self, id: u64) -> Option<DeviceInfo> {
+        self.live.get(&id).filter(|d| d.status == Status::Paired).map(|d| d.info.clone())
     }
 
     pub fn list(&self) -> Vec<DeviceView> {

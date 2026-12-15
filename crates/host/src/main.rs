@@ -1,4 +1,5 @@
 mod pairing;
+mod stream;
 
 use axum::{
     extract::{
@@ -12,6 +13,8 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use pairing::{DeviceInfo, DeviceView, Registry, ServerMsg};
+use sidescreen_display::DisplayBackend;
+use stream::Streamer;
 use serde::Deserialize;
 use std::{net::SocketAddr, sync::Arc};
 use tokio::sync::{mpsc, Mutex};
@@ -22,6 +25,9 @@ const ADMIN_HTML: &str = include_str!("../web/admin.html");
 #[derive(Clone)]
 struct App {
     reg: Arc<Mutex<Registry>>,
+    /// None when this OS/desktop has no usable display backend; pairing still
+    /// works, streaming reports an error to the device.
+    backend: Option<Arc<dyn DisplayBackend>>,
 }
 
 #[derive(Deserialize)]
@@ -36,6 +42,10 @@ enum ClientMsg {
         #[serde(flatten)]
         info: DeviceInfo,
     },
+    /// The paired device wants its monitor + video stream.
+    Start,
+    Answer { sdp: String },
+    Ice { mline: u32, candidate: String },
 }
 
 #[derive(Deserialize)]
@@ -117,6 +127,7 @@ async fn handle_ws(socket: WebSocket, app: App) {
     });
 
     let mut id: Option<u64> = None;
+    let mut streamer: Option<Arc<Streamer>> = None;
     while let Some(Ok(msg)) = stream.next().await {
         let Message::Text(text) = msg else { continue };
         let Ok(parsed) = serde_json::from_str::<ClientMsg>(&text) else { continue };
@@ -126,19 +137,77 @@ async fn handle_ws(socket: WebSocket, app: App) {
                 id = Some(app.reg.lock().await.register(info, token, tx.clone()));
             }
             ClientMsg::Info { info } => {
-                if let Some(id) = id {
-                    app.reg.lock().await.update_info(id, info);
+                let Some(id) = id else { continue };
+                app.reg.lock().await.update_info(id, info.clone());
+                if let Some(s) = &streamer {
+                    if let Err(e) = s.resize(&info) {
+                        tracing::warn!("resize failed: {e}");
+                    }
+                }
+            }
+            ClientMsg::Start if streamer.is_none() => {
+                let Some(id) = id else { continue };
+                let Some(info) = app.reg.lock().await.paired_info(id) else { continue };
+                let Some(backend) = app.backend.clone() else {
+                    let _ = tx.send(ServerMsg::Error {
+                        message: "this PC has no supported display backend".into(),
+                    });
+                    continue;
+                };
+                let tx2 = tx.clone();
+                match tokio::task::spawn_blocking(move || Streamer::start(backend, &info, tx2)).await {
+                    Ok(Ok(s)) => streamer = Some(Arc::new(s)),
+                    Ok(Err(e)) => {
+                        tracing::error!("could not start the stream: {e:#}");
+                        let _ = tx.send(ServerMsg::Error { message: format!("{e:#}") });
+                    }
+                    Err(e) => tracing::error!("stream task failed: {e}"),
+                }
+            }
+            ClientMsg::Answer { sdp } => {
+                if let Some(s) = &streamer {
+                    if let Err(e) = s.handle_answer(&sdp) {
+                        tracing::warn!("{e}");
+                    }
+                }
+            }
+            ClientMsg::Ice { mline, candidate } => {
+                if let Some(s) = &streamer {
+                    s.add_ice(mline, &candidate);
                 }
             }
             _ => {}
         }
     }
 
+    if let Some(s) = streamer.take() {
+        // Only this task holds the Arc, so we can take ownership to stop it.
+        if let Ok(s) = Arc::try_unwrap(s) {
+            let _ = tokio::task::spawn_blocking(move || s.stop()).await;
+        }
+    }
     if let Some(id) = id {
         app.reg.lock().await.remove(id);
         tracing::info!("device {id} disconnected");
     }
     writer.abort();
+}
+
+#[cfg(target_os = "linux")]
+fn make_backend() -> Option<Arc<dyn DisplayBackend>> {
+    match sidescreen_backend_linux::LinuxBackend::new() {
+        Ok(b) => Some(Arc::new(b)),
+        Err(e) => {
+            tracing::warn!("no display backend, pairing only: {e:#}");
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn make_backend() -> Option<Arc<dyn DisplayBackend>> {
+    tracing::warn!("no display backend for this OS yet, pairing only");
+    None
 }
 
 #[tokio::main]
@@ -151,7 +220,9 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let port: u16 = std::env::var("SIDESCREEN_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(3070);
-    let app_state = App { reg: Arc::new(Mutex::new(Registry::load())) };
+    stream::init()?;
+    let backend = make_backend();
+    let app_state = App { reg: Arc::new(Mutex::new(Registry::load())), backend };
 
     let router = Router::new()
         .route("/", get(client_page))

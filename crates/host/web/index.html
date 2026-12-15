@@ -20,12 +20,19 @@
     padding: .5rem .75rem; font: inherit; text-align: center; width: 12rem; }
   .dot { width: .6rem; height: .6rem; border-radius: 50%; background: #5f6368; display: inline-block; margin-right: .5rem; }
   .ok .dot { background: #34a853; }
+  #video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain;
+    background: #000; display: none; touch-action: none; }
+  body.live #video { display: block; }
+  body.live main { display: none; }
+  #err { color: #f28b82; max-width: 32ch; }
 </style>
 </head>
 <body>
+<video id="video" autoplay muted playsinline disablepictureinpicture></video>
 <main id="root">
   <h1>Sidescreen</h1>
   <div id="body" class="state">Connecting to your PC…</div>
+  <div id="err"></div>
   <label class="state">This device is called
     <input id="name" maxlength="32" autocomplete="off">
   </label>
@@ -50,8 +57,18 @@ function info() {
 
 function send(msg) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg)); }
 
+let started = false, pc = null, pendingIce = [];
+
+function startStream() {
+  if (started) return;
+  started = true;
+  send({ type: 'start' });
+}
+
 function render(status, code) {
   const body = $('body');
+  if (status === 'paired') startStream();
+  else { started = false; closePeer(); }
   body.className = 'state' + (status === 'paired' ? ' ok' : '');
   if (status === 'waiting') {
     body.textContent = 'Waiting for your PC. Select this device in the Sidescreen window on the PC.';
@@ -65,6 +82,55 @@ function render(status, code) {
   }
 }
 
+function closePeer() {
+  if (pc) { pc.close(); pc = null; }
+  pendingIce = [];
+  $('video').srcObject = null;
+  document.body.classList.remove('live');
+}
+
+async function onOffer(sdp) {
+  closePeer();
+  pc = new RTCPeerConnection({ iceServers: [] });  // LAN only: no STUN/TURN
+  const mine = pc;
+  pc.onicecandidate = (e) => {
+    if (e.candidate) send({ type: 'ice', mline: e.candidate.sdpMLineIndex ?? 0, candidate: e.candidate.candidate });
+  };
+  pc.ontrack = (e) => {
+    // Ask for the smallest playout buffer: this is a monitor, not a movie.
+    try { e.receiver.jitterBufferTarget = 0; } catch {}
+    try { e.receiver.playoutDelayHint = 0; } catch {}
+    const v = $('video');
+    v.srcObject = e.streams[0] || new MediaStream([e.track]);
+    v.play().catch(() => {});
+  };
+  pc.onconnectionstatechange = () => {
+    if (pc !== mine) return;
+    document.body.classList.toggle('live', pc.connectionState === 'connected');
+    if (pc.connectionState === 'failed') $('err').textContent = 'Lost the video connection.';
+  };
+  await pc.setRemoteDescription({ type: 'offer', sdp });
+  for (const c of pendingIce) await pc.addIceCandidate(c).catch(() => {});
+  pendingIce = [];
+  const answer = await pc.createAnswer();
+  await pc.setLocalDescription(answer);
+  send({ type: 'answer', sdp: pc.localDescription.sdp });
+}
+
+function onIce(m) {
+  const cand = { candidate: m.candidate, sdpMLineIndex: m.mline };
+  if (pc && pc.remoteDescription) pc.addIceCandidate(cand).catch(() => {});
+  else pendingIce.push(cand);  // can arrive before the offer is applied
+}
+
+// Tap to go fullscreen (needs a user gesture; unsupported on iPhone Safari,
+// where "Add to Home Screen" gives a fullscreen web app instead).
+$('video').addEventListener('click', () => {
+  const v = document.documentElement;
+  if (document.fullscreenElement) document.exitFullscreen?.();
+  else v.requestFullscreen?.().catch(() => {});
+});
+
 function connect() {
   ws = new WebSocket(`ws://${location.host}/ws`);
   ws.onopen = () => {
@@ -73,11 +139,17 @@ function connect() {
   };
   ws.onmessage = (e) => {
     const m = JSON.parse(e.data);
+    if (m.type === 'offer') return onOffer(m.sdp);
+    if (m.type === 'ice') return onIce(m);
+    if (m.type === 'error') { $('err').textContent = m.message; started = false; return; }
     if (m.type !== 'status') return;
     if (m.token) localStorage.setItem('token', m.token);
+    $('err').textContent = '';
     render(m.status, m.code);
   };
   ws.onclose = () => {
+    started = false;
+    closePeer();
     render('connecting');
     setTimeout(connect, retry);
     retry = Math.min(retry * 2, 5000);
