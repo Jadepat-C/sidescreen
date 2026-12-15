@@ -19,12 +19,12 @@ use std::{
         mpsc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use zbus::{
     blocking::Connection,
     proxy,
-    zvariant::{OwnedObjectPath, Value},
+    zvariant::{OwnedObjectPath, OwnedValue, Value},
 };
 
 #[proxy(
@@ -55,10 +55,95 @@ trait Stream {
     fn pipe_wire_stream_added(&self, node_id: u32) -> zbus::Result<()>;
 }
 
+// --- org.gnome.Mutter.DisplayConfig, only what scaling needs -------------------
+
+type Mode = (String, i32, i32, f64, f64, Vec<f64>, HashMap<String, OwnedValue>);
+type Monitor = ((String, String, String, String), Vec<Mode>, HashMap<String, OwnedValue>);
+type Logical = (i32, i32, f64, u32, bool, Vec<(String, String, String, String)>, HashMap<String, OwnedValue>);
+type CurrentState = (u32, Vec<Monitor>, Vec<Logical>, HashMap<String, OwnedValue>);
+type ApplyLogical = (i32, i32, f64, u32, bool, Vec<(String, String, HashMap<String, Value<'static>>)>);
+
+#[proxy(
+    interface = "org.gnome.Mutter.DisplayConfig",
+    default_service = "org.gnome.Mutter.DisplayConfig",
+    default_path = "/org/gnome/Mutter/DisplayConfig"
+)]
+trait DisplayConfig {
+    fn get_current_state(&self) -> zbus::Result<CurrentState>;
+    fn apply_monitors_config(
+        &self,
+        serial: u32,
+        method: u32,
+        logical_monitors: Vec<ApplyLogical>,
+        properties: HashMap<&str, Value<'_>>,
+    ) -> zbus::Result<()>;
+}
+
+const METHOD_TEMPORARY: u32 = 1; // not persisted: gone on logout, no confirmation dialog
+
+fn current_mode(m: &Monitor) -> Option<&Mode> {
+    m.1.iter().find(|mode| mode.6.get("is-current").and_then(|v| v.downcast_ref::<bool>().ok()).unwrap_or(false))
+}
+
+fn is_virtual(connector: &str) -> bool {
+    connector.starts_with("Meta-")
+}
+
+/// Logical (post-scale) size of a monitor in the layout.
+fn logical_size(mode: &Mode, scale: f64, transform: u32) -> (i32, i32) {
+    let (w, h) = ((mode.1 as f64 / scale).round() as i32, (mode.2 as f64 / scale).round() as i32);
+    if transform % 2 == 1 { (h, w) } else { (w, h) }
+}
+
+/// A real monitor's layout entry, as ApplyMonitorsConfig wants it.
+type Baseline = Vec<ApplyLogical>;
+
+/// The real monitors as they are right now: position, scale, rotation and the
+/// exact mode (resolution + refresh rate) in use.
+fn snapshot_real(state: &CurrentState) -> Baseline {
+    let mut out = Vec::new();
+    for (x, y, scale, transform, primary, mons, _) in &state.2 {
+        if mons.first().is_none_or(|m| is_virtual(&m.0)) {
+            continue;
+        }
+        let members: Vec<_> = mons
+            .iter()
+            .filter_map(|m| {
+                let mon = state.1.iter().find(|mon| mon.0 .0 == m.0)?;
+                Some((m.0.clone(), current_mode(mon)?.0.clone(), HashMap::new()))
+            })
+            .collect();
+        out.push((*x, *y, *scale, *transform, *primary, members));
+    }
+    out
+}
+
+/// A saved layout is only reusable while every monitor in it is still
+/// connected and still offers the saved mode.
+fn baseline_valid(state: &CurrentState, base: &Baseline) -> bool {
+    !base.is_empty()
+        && base.iter().all(|(.., members)| {
+            members.iter().all(|(conn, mode_id, _)| {
+                state.1.iter().find(|m| &m.0 .0 == conn).is_some_and(|m| m.1.iter().any(|mode| &mode.0 == mode_id))
+            })
+        })
+}
+
 pub struct LinuxBackend {
     conn: Connection,
     next_id: AtomicU64,
     sessions: Mutex<HashMap<DisplayId, OwnedObjectPath>>,
+    /// display -> Mutter connector name ("Meta-0"), learned on first set_scale.
+    connectors: Mutex<HashMap<DisplayId, String>>,
+    /// Serialises layout changes: each apply rewrites the whole layout.
+    layout_lock: Mutex<()>,
+    /// The user's real monitor settings from before the first virtual monitor.
+    /// Mutter falls back to a default layout (e.g. 60 Hz, scale 1) for a new
+    /// set of monitors; we put the real ones back so the main display does not
+    /// change just because a phone connected.
+    baseline: Mutex<Option<Baseline>>,
+    /// Scale chosen for each display, re-applied whenever the layout is rewritten.
+    scales: Mutex<HashMap<DisplayId, f64>>,
 }
 
 impl LinuxBackend {
@@ -70,7 +155,110 @@ impl LinuxBackend {
         };
         let probe = ScreenCastProxyBlocking::new(&conn).map_err(|e| not_gnome(&e))?;
         probe.inner().introspect().map_err(|e| not_gnome(&e))?;
-        Ok(Self { conn, next_id: AtomicU64::new(1), sessions: Mutex::new(HashMap::new()) })
+        Ok(Self {
+            conn,
+            next_id: AtomicU64::new(1),
+            sessions: Mutex::new(HashMap::new()),
+            connectors: Mutex::new(HashMap::new()),
+            layout_lock: Mutex::new(()),
+            baseline: Mutex::new(None),
+            scales: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Snapshot the real layout, but only while no virtual monitor exists (once
+    /// one does, the settings we would read are Mutter's temporary defaults).
+    fn remember_real_layout(&self) {
+        let _guard = self.layout_lock.lock().unwrap();
+        if !self.sessions.lock().unwrap().is_empty() || self.baseline.lock().unwrap().is_some() {
+            return;
+        }
+        let Ok(cfg) = DisplayConfigProxyBlocking::new(&self.conn) else { return };
+        let Ok(state) = cfg.get_current_state() else { return };
+        if state.1.iter().any(|m| is_virtual(&m.0 .0)) {
+            return;
+        }
+        let base = snapshot_real(&state);
+        if !base.is_empty() {
+            *self.baseline.lock().unwrap() = Some(base);
+        }
+    }
+
+    /// Write the whole layout: the user's real monitors exactly as they were
+    /// before any virtual monitor, then the virtual ones side by side to the
+    /// right of them with the scale chosen for each. Call with `layout_lock` held.
+    fn apply_layout(&self, cfg: &DisplayConfigProxyBlocking<'_>, state: &CurrentState) -> Result<()> {
+        let mode_id_of = |conn: &str| -> Option<(String, &Mode)> {
+            let m = state.1.iter().find(|m| m.0 .0 == conn)?;
+            let mode = current_mode(m)?;
+            Some((mode.0.clone(), mode))
+        };
+        let mut layout: Vec<ApplyLogical> = Vec::new();
+        let mut virtuals: Vec<(String, ApplyLogical, i32)> = Vec::new();
+        let mut right_edge = 0;
+
+        // Real monitors: the saved settings if still valid, else what they are now.
+        let saved = self.baseline.lock().unwrap().clone().filter(|b| baseline_valid(state, b));
+        for entry in saved.unwrap_or_else(|| snapshot_real(state)) {
+            let (x, _, scale_r, transform, _, members) = &entry;
+            if let Some((conn, mode_id, _)) = members.first() {
+                let mode = state.1.iter().find(|m| &m.0 .0 == conn).and_then(|m| m.1.iter().find(|md| &md.0 == mode_id));
+                if let Some(mode) = mode {
+                    right_edge = right_edge.max(x + logical_size(mode, *scale_r, *transform).0);
+                }
+            }
+            layout.push(entry);
+        }
+
+        // Virtual monitors: the scale chosen for the display that owns each connector.
+        let wanted = |name: &str| -> Option<f64> {
+            let owner = self.connectors.lock().unwrap().iter().find(|(_, c)| c.as_str() == name).map(|(id, _)| *id)?;
+            self.scales.lock().unwrap().get(&owner).copied()
+        };
+        for (x, y, lscale, transform, primary, mons, _) in &state.2 {
+            let names: Vec<&str> = mons.iter().map(|m| m.0.as_str()).collect();
+            let Some(first) = names.first().filter(|n| is_virtual(n)) else { continue };
+            let scale_now = wanted(first).unwrap_or(*lscale);
+            let members: Vec<(String, String, HashMap<String, Value<'static>>)> = names
+                .iter()
+                .filter_map(|n| mode_id_of(n).map(|(id, _)| (n.to_string(), id, HashMap::new())))
+                .collect();
+            let Some((_, mode)) = mode_id_of(first) else { continue };
+            let (lw, _) = logical_size(mode, scale_now, *transform);
+            virtuals.push((first.to_string(), (*x, *y, scale_now, *transform, *primary, members), lw));
+        }
+        virtuals.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut x = right_edge;
+        for (_, mut entry, lw) in virtuals {
+            entry.0 = x;
+            entry.1 = 0;
+            x += lw;
+            layout.push(entry);
+        }
+
+        cfg.apply_monitors_config(state.0, METHOD_TEMPORARY, layout, HashMap::new())
+            .context("GNOME refused the monitor layout")
+    }
+
+    /// A monitor went away while others remain: Mutter falls back to its
+    /// default layout for the new set (60 Hz, scale 1), so put ours back.
+    fn restore_layout(&self) {
+        let _guard = self.layout_lock.lock().unwrap();
+        let Ok(cfg) = DisplayConfigProxyBlocking::new(&self.conn) else { return };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let Ok(state) = cfg.get_current_state() else { return };
+            let known: Vec<String> = self.connectors.lock().unwrap().values().cloned().collect();
+            let virtuals: Vec<&str> = state.1.iter().map(|m| m.0 .0.as_str()).filter(|n| is_virtual(n)).collect();
+            // Settled once Mutter's virtual monitors are exactly the ones still ours.
+            if virtuals.len() == known.len() || Instant::now() > deadline {
+                if let Err(e) = self.apply_layout(&cfg, &state) {
+                    tracing::warn!("could not restore the monitor layout: {e:#}");
+                }
+                return;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
     }
 
     fn session_proxy(&self, path: &OwnedObjectPath) -> Result<SessionProxyBlocking<'static>> {
@@ -80,6 +268,7 @@ impl LinuxBackend {
 
 impl DisplayBackend for LinuxBackend {
     fn create(&self, spec: &DisplaySpec) -> Result<CreatedDisplay> {
+        self.remember_real_layout();
         let screencast = ScreenCastProxyBlocking::new(&self.conn)?;
         let session_path = screencast.create_session(HashMap::new())?;
         let session = self.session_proxy(&session_path)?;
@@ -130,11 +319,73 @@ impl DisplayBackend for LinuxBackend {
         }
     }
 
+    fn set_scale(&self, id: DisplayId, width: u32, height: u32, scale: f64) -> Result<()> {
+        let _guard = self.layout_lock.lock().unwrap();
+        let cfg = DisplayConfigProxyBlocking::new(&self.conn)?;
+        let (w, h) = (width as i32, height as i32);
+        let deadline = Instant::now() + Duration::from_secs(6);
+
+        // Wait until Mutter has this monitor at the requested pixel size.
+        let (state, connector) = loop {
+            let state = cfg.get_current_state()?;
+            let known = self.connectors.lock().unwrap().get(&id).cloned();
+            let taken: Vec<String> = self.connectors.lock().unwrap().values().cloned().collect();
+            let found = state.1.iter().find_map(|m| {
+                let name = &m.0 .0;
+                let at_size = current_mode(m).is_some_and(|mode| (mode.1, mode.2) == (w, h));
+                let ours = match &known {
+                    Some(k) => k == name,
+                    None => is_virtual(name) && !taken.contains(name),
+                };
+                (ours && at_size).then(|| name.clone())
+            });
+            if let Some(name) = found {
+                break (state, name);
+            }
+            if !self.sessions.lock().unwrap().contains_key(&id) {
+                tracing::debug!("{id:?} was removed before it could be scaled");
+                return Ok(());
+            }
+            if Instant::now() > deadline {
+                bail!("the virtual monitor did not appear at {width}x{height} in time");
+            }
+            thread::sleep(Duration::from_millis(100));
+        };
+        self.connectors.lock().unwrap().insert(id, connector.clone());
+
+        // Snap to the closest scale Mutter offers for this exact mode.
+        let monitor = state.1.iter().find(|m| m.0 .0 == connector).unwrap();
+        let mode = current_mode(monitor).unwrap();
+        let applied = mode
+            .5
+            .iter()
+            .copied()
+            .min_by(|a, b| (a - scale).abs().total_cmp(&(b - scale).abs()))
+            .unwrap_or(1.0);
+        if (applied - scale).abs() > 0.01 {
+            tracing::warn!("scale {scale} is not offered for {width}x{height}; using {applied}");
+        }
+        self.scales.lock().unwrap().insert(id, applied);
+        self.apply_layout(&cfg, &state)?;
+        tracing::info!("{connector}: scale {applied} ({}x{} logical)", (w as f64 / applied).round(), (h as f64 / applied).round());
+        Ok(())
+    }
+
     fn destroy(&self, id: DisplayId) -> Result<()> {
+        self.connectors.lock().unwrap().remove(&id);
         let path = self.sessions.lock().unwrap().remove(&id);
+        if self.sessions.lock().unwrap().is_empty() {
+            // Mutter restores the user's own layout by itself; take a fresh
+            // snapshot next time in case they changed it meanwhile.
+            *self.baseline.lock().unwrap() = None;
+        }
+        self.scales.lock().unwrap().remove(&id);
         if let Some(path) = path {
             self.session_proxy(&path)?.stop()?;
             tracing::info!("virtual monitor {id:?} removed");
+        }
+        if !self.sessions.lock().unwrap().is_empty() {
+            self.restore_layout();
         }
         Ok(())
     }

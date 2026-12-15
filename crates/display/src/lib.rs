@@ -52,6 +52,13 @@ pub trait DisplayBackend: Send + Sync {
     fn create(&self, spec: &DisplaySpec) -> anyhow::Result<CreatedDisplay>;
     /// Change the monitor's resolution (device rotated / resized).
     fn resize(&self, id: DisplayId, width: u32, height: u32) -> anyhow::Result<()>;
+    /// Apply a UI scale to the monitor (`width`/`height` are its pixel size, so
+    /// the backend can wait until the OS has the monitor at that size). The
+    /// backend uses the closest scale the OS supports. No-op where the OS
+    /// handles scaling itself.
+    fn set_scale(&self, _id: DisplayId, _width: u32, _height: u32, _scale: f64) -> anyhow::Result<()> {
+        Ok(())
+    }
     fn destroy(&self, id: DisplayId) -> anyhow::Result<()>;
     /// Inject input so it lands on this specific monitor.
     fn inject(&self, id: DisplayId, event: &InputEvent) -> anyhow::Result<()>;

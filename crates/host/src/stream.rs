@@ -58,19 +58,54 @@ fn count_buffers(pad: gst::Pad, on_buffer: impl Fn(usize) + Send + Sync + 'stati
     });
 }
 
-/// Monitor size for a device: its orientation-aware pixel size, scaled down to
-/// the budget, with even dimensions (required by 4:2:0 video).
-pub fn fit_size(info: &DeviceInfo) -> (u32, u32) {
+#[derive(Clone, Copy, Debug)]
+pub struct Layout {
+    pub width: u32,
+    pub height: u32,
+    /// UI scale to ask the OS for, so text on the device is readable.
+    pub scale: f64,
+}
+
+const SCALES: [f64; 5] = [1.0, 1.5, 2.0, 2.5, 3.0];
+/// Below this many logical pixels on the short edge, desktop apps stop fitting.
+const MIN_LOGICAL_SHORT: f64 = 560.0;
+
+/// A scale only exists for a mode if width and height divide into whole
+/// logical pixels; video also needs even sizes. This is the pixel multiple that
+/// guarantees both.
+fn step_for(scale: f64) -> u32 {
+    if (scale - 2.5).abs() < 0.01 {
+        10
+    } else if (scale - 1.5).abs() < 0.01 || (scale - 3.0).abs() < 0.01 {
+        6
+    } else {
+        2
+    }
+}
+
+/// Size and scale of the monitor for a device. The size is the device's
+/// orientation-aware pixel size scaled down to the encoder budget; the scale is
+/// the one closest to the device's natural pixel density that still leaves a
+/// usable desktop. On rotation pass `keep_scale` so text stays the same size.
+pub fn plan_layout(info: &DeviceInfo, keep_scale: Option<f64>) -> Layout {
     let long = info.width.max(info.height).max(2) as f64;
     let short = info.width.min(info.height).max(2) as f64;
     let k = 1.0f64.min(MAX_EDGE / long).min((MAX_PIXELS / (long * short)).sqrt());
-    let even = |v: f64| (((v * k).round() as u32) & !1).max(2);
-    let (l, s) = (even(long), even(short));
-    if info.landscape {
-        (l, s)
-    } else {
-        (s, l)
-    }
+    let (pl, ps) = (long * k, short * k);
+    let natural = info.dpr.max(1.0) * k;
+    let scale = keep_scale.unwrap_or_else(|| {
+        SCALES
+            .iter()
+            .copied()
+            .filter(|s| ps / s >= MIN_LOGICAL_SHORT)
+            .min_by(|a, b| (a - natural).abs().total_cmp(&(b - natural).abs()))
+            .unwrap_or(1.0)
+    });
+    let step = step_for(scale);
+    let snap = |v: f64| (((v as u32) / step) * step).max(step);
+    let (l, s) = (snap(pl), snap(ps));
+    let (width, height) = if info.landscape { (l, s) } else { (s, l) };
+    Layout { width, height, scale }
 }
 
 fn size_caps(w: u32, h: u32) -> gst::Caps {
@@ -84,6 +119,7 @@ pub struct Streamer {
     webrtc: gst::Element,
     size_filter: gst::Element,
     stop_bus: Arc<AtomicBool>,
+    layout: Mutex<Layout>,
 }
 
 impl Streamer {
@@ -93,13 +129,15 @@ impl Streamer {
         info: &DeviceInfo,
         tx: UnboundedSender<ServerMsg>,
     ) -> Result<Self> {
-        let (w, h) = fit_size(info);
+        let layout = plan_layout(info, None);
+        let (w, h) = (layout.width, layout.height);
         let created = backend
-            .create(&DisplaySpec { name: info.name.clone(), width: w, height: h, scale: info.dpr })
+            .create(&DisplaySpec { name: info.name.clone(), width: w, height: h, scale: layout.scale })
             .context("could not create the virtual monitor")?;
-        match Self::build(backend.clone(), created.id, &created.source, w, h, tx) {
+        match Self::build(backend.clone(), created.id, &created.source, layout, tx) {
             Ok(s) => {
-                tracing::info!("streaming '{}' at {w}x{h}", info.name);
+                tracing::info!("streaming '{}' at {w}x{h}, scale {}", info.name, layout.scale);
+                s.apply_scale(layout);
                 Ok(s)
             }
             Err(e) => {
@@ -113,10 +151,10 @@ impl Streamer {
         backend: Arc<dyn DisplayBackend>,
         display: DisplayId,
         source: &FrameSource,
-        w: u32,
-        h: u32,
+        layout: Layout,
         tx: UnboundedSender<ServerMsg>,
     ) -> Result<Self> {
+        let (w, h) = (layout.width, layout.height);
         let src = match source {
             FrameSource::PipeWire { node_id } => {
                 format!("pipewiresrc path={node_id} do-timestamp=true keepalive-time=250")
@@ -173,7 +211,7 @@ impl Streamer {
         }
 
         pipeline.set_state(gst::State::Playing).context("pipeline would not start")?;
-        let this = Self { backend, display, pipeline, webrtc, size_filter, stop_bus };
+        let this = Self { backend, display, pipeline, webrtc, size_filter, stop_bus, layout: Mutex::new(layout) };
         this.create_offer(tx);
         Ok(this)
     }
@@ -312,12 +350,35 @@ impl Streamer {
         self.webrtc.emit_by_name::<()>("add-ice-candidate", &[&mline, &candidate]);
     }
 
+    /// Apply the UI scale once the OS has the monitor at this size. Done on a
+    /// separate thread: the monitor only appears after the capture attaches and
+    /// the OS can take a moment, and the video offer must not wait for it.
+    fn apply_scale(&self, layout: Layout) {
+        let backend = self.backend.clone();
+        let display = self.display;
+        std::thread::spawn(move || {
+            if let Err(e) = backend.set_scale(display, layout.width, layout.height, layout.scale) {
+                tracing::warn!("could not set the monitor scale: {e:#}");
+            }
+        });
+    }
+
     /// The device rotated or resized: renegotiate the capture size in place.
+    /// The scale is kept so text stays the same size.
     pub fn resize(&self, info: &DeviceInfo) -> Result<()> {
-        let (w, h) = fit_size(info);
-        self.backend.resize(self.display, w, h)?;
-        self.size_filter.set_property("caps", size_caps(w, h));
-        tracing::info!("'{}' resized to {w}x{h}", info.name);
+        let keep = self.layout.lock().unwrap().scale;
+        let layout = plan_layout(info, Some(keep));
+        {
+            let mut current = self.layout.lock().unwrap();
+            if (current.width, current.height) == (layout.width, layout.height) {
+                return Ok(()); // same size: nothing to do
+            }
+            *current = layout;
+        }
+        self.backend.resize(self.display, layout.width, layout.height)?;
+        self.size_filter.set_property("caps", size_caps(layout.width, layout.height));
+        tracing::info!("'{}' resized to {}x{}", info.name, layout.width, layout.height);
+        self.apply_scale(layout);
         Ok(())
     }
 
