@@ -26,8 +26,14 @@ use tokio::sync::mpsc::UnboundedSender;
 /// Software x264 has to keep up, so cap the monitor size. A phone's native
 /// 1080x2400 and a tablet's 2360x1640 both fit under this budget unchanged or
 /// close to it.
-const MAX_PIXELS: f64 = 2_800_000.0;
+const MAX_PIXELS: f64 = 1_000_000.0;
 const MAX_EDGE: f64 = 2560.0;
+/// An idle desktop repeats its last frame this often (ms). This is deliberately fast:
+/// the encoder budgets every frame as if it came at the capture's 60 fps ceiling, so
+/// with slow repeats (it was 250 ms) a window that has just arrived took about five
+/// seconds to sharpen, a few frames at a time. At about 30 fps it settles in about a
+/// second, and an unchanged picture costs only ~3% of one core.
+const KEEPALIVE_MS: u32 = 33;
 /// The encoder starts here and adapts between the limits using the device's
 /// RTCP loss/RTT reports (there is no congestion-control element available).
 const START_KBPS: u32 = 8_000;
@@ -219,7 +225,7 @@ impl Streamer {
                 // always-copy is required with keepalive: without a private copy the
                 // repeated frame aliases a PipeWire buffer that is already being
                 // overwritten, which shows stale or half-updated content.
-                format!("pipewiresrc path={node_id} do-timestamp=true keepalive-time=250 always-copy=true")
+                format!("pipewiresrc path={node_id} do-timestamp=true keepalive-time={KEEPALIVE_MS} always-copy=true")
             }
             FrameSource::Windows { monitor_handle, .. } => {
                 // Direct3D desktop duplication of the virtual monitor. d3d11convert does the
@@ -245,6 +251,7 @@ impl Streamer {
              ! application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000 \
              ! webrtcbin name=webrtc bundle-policy=max-bundle"
         );
+        tracing::debug!("pipeline: {desc}");
         let pipeline = gst::parse::launch(&desc)
             .context("could not build the video pipeline")?
             .downcast::<gst::Pipeline>()
