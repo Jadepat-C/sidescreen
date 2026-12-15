@@ -26,6 +26,7 @@ pub struct DisplaySpec {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputEvent {
     PointerMove { x: f64, y: f64 },
+    /// `button`: 0 left, 1 middle, 2 right (web convention).
     PointerButton { button: u8, pressed: bool },
     Scroll { dx: f64, dy: f64 },
     TouchDown { slot: u32, x: f64, y: f64 },

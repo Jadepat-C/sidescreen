@@ -14,7 +14,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use pairing::{DeviceInfo, DeviceView, Registry, ServerMsg};
 use sidescreen_display::DisplayBackend;
-use stream::Streamer;
+use stream::{Streamer, WireInput};
 use serde::Deserialize;
 use std::{net::SocketAddr, sync::Arc};
 use tokio::sync::{mpsc, Mutex};
@@ -46,6 +46,11 @@ enum ClientMsg {
     Start,
     Answer { sdp: String },
     Ice { mline: u32, candidate: String },
+    /// Touch/pointer input for the device's monitor.
+    Input {
+        #[serde(flatten)]
+        event: WireInput,
+    },
 }
 
 #[derive(Deserialize)]
@@ -174,6 +179,12 @@ async fn handle_ws(socket: WebSocket, app: App) {
             ClientMsg::Ice { mline, candidate } => {
                 if let Some(s) = &streamer {
                     s.add_ice(mline, &candidate);
+                }
+            }
+            ClientMsg::Input { event } => {
+                // Only a streaming (hence paired) device has a streamer.
+                if let Some(s) = &streamer {
+                    s.input(event);
                 }
             }
             _ => {}

@@ -16,7 +16,7 @@ use std::{
     collections::HashMap,
     sync::{
         atomic::{AtomicU64, Ordering},
-        mpsc, Mutex,
+        mpsc, Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -129,10 +129,61 @@ fn baseline_valid(state: &CurrentState, base: &Baseline) -> bool {
         })
 }
 
+#[proxy(
+    interface = "org.gnome.Mutter.RemoteDesktop",
+    default_service = "org.gnome.Mutter.RemoteDesktop",
+    default_path = "/org/gnome/Mutter/RemoteDesktop"
+)]
+trait RemoteDesktop {
+    fn create_session(&self) -> zbus::Result<OwnedObjectPath>;
+}
+
+/// A RemoteDesktop session linked to a ScreenCast session: input sent through
+/// it is addressed to that session's stream, i.e. to that virtual monitor.
+#[proxy(
+    interface = "org.gnome.Mutter.RemoteDesktop.Session",
+    default_service = "org.gnome.Mutter.RemoteDesktop"
+)]
+trait RdSession {
+    #[zbus(property)]
+    fn session_id(&self) -> zbus::Result<String>;
+    fn start(&self) -> zbus::Result<()>;
+    fn stop(&self) -> zbus::Result<()>;
+    fn notify_pointer_motion_absolute(&self, stream: &str, x: f64, y: f64) -> zbus::Result<()>;
+    fn notify_pointer_button(&self, button: i32, state: bool) -> zbus::Result<()>;
+    fn notify_pointer_axis(&self, dx: f64, dy: f64, flags: u32) -> zbus::Result<()>;
+    fn notify_touch_down(&self, stream: &str, slot: u32, x: f64, y: f64) -> zbus::Result<()>;
+    fn notify_touch_motion(&self, stream: &str, slot: u32, x: f64, y: f64) -> zbus::Result<()>;
+    fn notify_touch_up(&self, slot: u32) -> zbus::Result<()>;
+}
+
+/// Everything needed to drive one virtual monitor.
+struct Handle {
+    screencast: SessionProxyBlocking<'static>,
+    /// None when RemoteDesktop was unavailable: the monitor streams but takes no input.
+    remote: Option<RdSessionProxyBlocking<'static>>,
+    /// Object path of the ScreenCast stream, the target for pointer/touch events.
+    stream: String,
+}
+
+impl Handle {
+    fn stop(&self) -> zbus::Result<()> {
+        match &self.remote {
+            Some(rd) => rd.stop(), // also closes the linked ScreenCast session
+            None => self.screencast.stop(),
+        }
+    }
+}
+
+// Linux evdev button codes, which is what Mutter expects.
+const BTN_LEFT: i32 = 0x110;
+const BTN_RIGHT: i32 = 0x111;
+const BTN_MIDDLE: i32 = 0x112;
+
 pub struct LinuxBackend {
     conn: Connection,
     next_id: AtomicU64,
-    sessions: Mutex<HashMap<DisplayId, OwnedObjectPath>>,
+    sessions: Mutex<HashMap<DisplayId, Arc<Handle>>>,
     /// display -> Mutter connector name ("Meta-0"), learned on first set_scale.
     connectors: Mutex<HashMap<DisplayId, String>>,
     /// Serialises layout changes: each apply rewrites the whole layout.
@@ -261,6 +312,14 @@ impl LinuxBackend {
         }
     }
 
+    /// A fresh RemoteDesktop session and its id (to link the ScreenCast session).
+    fn new_remote_session(&self) -> Result<(RdSessionProxyBlocking<'static>, String)> {
+        let path = RemoteDesktopProxyBlocking::new(&self.conn)?.create_session()?;
+        let rd = RdSessionProxyBlocking::builder(&self.conn).path(path)?.build()?;
+        let id = rd.session_id()?;
+        Ok((rd, id))
+    }
+
     fn session_proxy(&self, path: &OwnedObjectPath) -> Result<SessionProxyBlocking<'static>> {
         Ok(SessionProxyBlocking::builder(&self.conn).path(path.clone())?.build()?)
     }
@@ -269,20 +328,38 @@ impl LinuxBackend {
 impl DisplayBackend for LinuxBackend {
     fn create(&self, spec: &DisplaySpec) -> Result<CreatedDisplay> {
         self.remember_real_layout();
+
+        // A linked RemoteDesktop session gives us input for this monitor. If it
+        // is unavailable we still stream, just without input.
+        let remote = match self.new_remote_session() {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::warn!("input will not work, RemoteDesktop is unavailable: {e:#}");
+                None
+            }
+        };
+        let mut props = HashMap::new();
+        if let Some((_, session_id)) = &remote {
+            props.insert("remote-desktop-session-id", Value::from(session_id.clone()));
+        }
         let screencast = ScreenCastProxyBlocking::new(&self.conn)?;
-        let session_path = screencast.create_session(HashMap::new())?;
+        let session_path = screencast.create_session(props)?;
         let session = self.session_proxy(&session_path)?;
+        let remote = remote.map(|(rd, _)| rd);
 
         // From here on, any failure must stop the session so no monitor leaks.
-        let result = (|| -> Result<u32> {
+        let result = (|| -> Result<(u32, String)> {
             let mut props = HashMap::new();
             props.insert("cursor-mode", Value::from(1u32)); // 1 = cursor drawn into the stream
             let stream_path = session.record_virtual(props)?;
-            let stream = StreamProxyBlocking::builder(&self.conn).path(stream_path)?.build()?;
+            let stream = StreamProxyBlocking::builder(&self.conn).path(stream_path.clone())?.build()?;
 
             // Subscribe before Start, or the signal can be missed.
             let mut added = stream.receive_pipe_wire_stream_added()?;
-            session.start()?;
+            match &remote {
+                Some(rd) => rd.start()?, // starts the linked ScreenCast session too
+                None => session.start()?,
+            }
 
             let (tx, rx) = mpsc::channel();
             thread::spawn(move || {
@@ -291,21 +368,28 @@ impl DisplayBackend for LinuxBackend {
                 }
             });
             match rx.recv_timeout(Duration::from_secs(5)) {
-                Ok(Ok(node)) => Ok(node),
+                Ok(Ok(node)) => Ok((node, stream_path.as_str().to_string())),
                 Ok(Err(e)) => bail!("bad PipeWireStreamAdded signal: {e}"),
                 Err(_) => bail!("timed out waiting for the PipeWire stream"),
             }
         })();
 
+        let handle = Handle { screencast: session, remote, stream: String::new() };
         match result {
-            Ok(node_id) => {
+            Ok((node_id, stream)) => {
                 let id = DisplayId(self.next_id.fetch_add(1, Ordering::Relaxed));
-                self.sessions.lock().unwrap().insert(id, session_path);
-                tracing::info!("virtual monitor '{}' ready (pipewire node {node_id})", spec.name);
+                let handle = Arc::new(Handle { stream, ..handle });
+                let input = handle.remote.is_some();
+                self.sessions.lock().unwrap().insert(id, handle);
+                tracing::info!(
+                    "virtual monitor '{}' ready (pipewire node {node_id}, input {})",
+                    spec.name,
+                    if input { "on" } else { "off" }
+                );
                 Ok(CreatedDisplay { id, source: FrameSource::PipeWire { node_id } })
             }
             Err(e) => {
-                let _ = session.stop();
+                let _ = handle.stop();
                 Err(e)
             }
         }
@@ -380,8 +464,8 @@ impl DisplayBackend for LinuxBackend {
             *self.baseline.lock().unwrap() = None;
         }
         self.scales.lock().unwrap().remove(&id);
-        if let Some(path) = path {
-            self.session_proxy(&path)?.stop()?;
+        if let Some(handle) = path {
+            handle.stop()?;
             tracing::info!("virtual monitor {id:?} removed");
         }
         if !self.sessions.lock().unwrap().is_empty() {
@@ -390,7 +474,36 @@ impl DisplayBackend for LinuxBackend {
         Ok(())
     }
 
-    fn inject(&self, _id: DisplayId, _event: &InputEvent) -> Result<()> {
-        bail!("input injection is not implemented yet")
+    fn inject(&self, id: DisplayId, event: &InputEvent) -> Result<()> {
+        let handle = self.sessions.lock().unwrap().get(&id).cloned().ok_or_else(|| anyhow!("unknown display"))?;
+        let Some(rd) = &handle.remote else { bail!("input is not available for this monitor") };
+        let stream = handle.stream.as_str();
+        // Mutter reads absolute positions in logical pixels (monitor pixels divided
+        // by its scale); the shared InputEvent is in monitor pixels.
+        let scale = self.scales.lock().unwrap().get(&id).copied().unwrap_or(1.0);
+        let event = &match event {
+            InputEvent::PointerMove { x, y } => InputEvent::PointerMove { x: x / scale, y: y / scale },
+            InputEvent::TouchDown { slot, x, y } => InputEvent::TouchDown { slot: *slot, x: x / scale, y: y / scale },
+            InputEvent::TouchMove { slot, x, y } => InputEvent::TouchMove { slot: *slot, x: x / scale, y: y / scale },
+            other => other.clone(),
+        };
+        match *event {
+            InputEvent::PointerMove { x, y } => rd.notify_pointer_motion_absolute(stream, x, y)?,
+            InputEvent::PointerButton { button, pressed } => {
+                // Web convention in, evdev out: 0 left, 1 middle, 2 right.
+                let code = match button {
+                    0 => BTN_LEFT,
+                    1 => BTN_MIDDLE,
+                    2 => BTN_RIGHT,
+                    n => BTN_LEFT + n as i32,
+                };
+                rd.notify_pointer_button(code, pressed)?
+            }
+            InputEvent::Scroll { dx, dy } => rd.notify_pointer_axis(dx, dy, 0)?,
+            InputEvent::TouchDown { slot, x, y } => rd.notify_touch_down(stream, slot, x, y)?,
+            InputEvent::TouchMove { slot, x, y } => rd.notify_touch_motion(stream, slot, x, y)?,
+            InputEvent::TouchUp { slot } => rd.notify_touch_up(slot)?,
+        }
+        Ok(())
     }
 }

@@ -12,7 +12,8 @@ use gstreamer as gst;
 use gstreamer::prelude::*;
 use gstreamer_sdp as gst_sdp;
 use gstreamer_webrtc as gst_webrtc;
-use sidescreen_display::{DisplayBackend, DisplayId, DisplaySpec, FrameSource};
+use serde::Deserialize;
+use sidescreen_display::{DisplayBackend, DisplayId, DisplaySpec, FrameSource, InputEvent};
 use std::{
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -112,6 +113,56 @@ fn size_caps(w: u32, h: u32) -> gst::Caps {
     gst::Caps::builder("video/x-raw").field("width", w as i32).field("height", h as i32).build()
 }
 
+/// Input as the device sends it: positions are fractions (0..1) of the video,
+/// so the device never needs to know the monitor's pixel size.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireInput {
+    PointerMove { x: f64, y: f64 },
+    PointerButton { button: u8, pressed: bool },
+    Scroll { dx: f64, dy: f64 },
+    TouchDown { slot: u32, x: f64, y: f64 },
+    TouchMove { slot: u32, x: f64, y: f64 },
+    TouchUp { slot: u32 },
+}
+
+/// Drop motion events that a later one in the same batch supersedes, keeping
+/// everything else (presses, releases) in order. Without this a burst of
+/// events behind a slow call turns into visible lag.
+fn coalesce(batch: Vec<InputEvent>) -> Vec<InputEvent> {
+    let mut out: Vec<InputEvent> = Vec::with_capacity(batch.len());
+    let mut pending_pointer: Option<usize> = None;
+    let mut pending_touch: std::collections::HashMap<u32, usize> = Default::default();
+    for ev in batch {
+        match ev {
+            InputEvent::PointerMove { .. } => match pending_pointer {
+                Some(i) => out[i] = ev,
+                None => {
+                    pending_pointer = Some(out.len());
+                    out.push(ev);
+                }
+            },
+            InputEvent::TouchMove { slot, .. } => match pending_touch.get(&slot) {
+                Some(&i) => out[i] = ev,
+                None => {
+                    pending_touch.insert(slot, out.len());
+                    out.push(ev);
+                }
+            },
+            InputEvent::TouchDown { slot, .. } | InputEvent::TouchUp { slot } => {
+                pending_touch.remove(&slot);
+                out.push(ev);
+            }
+            InputEvent::PointerButton { .. } => {
+                pending_pointer = None; // a click must see the pointer where it was
+                out.push(ev);
+            }
+            InputEvent::Scroll { .. } => out.push(ev),
+        }
+    }
+    out
+}
+
 pub struct Streamer {
     backend: Arc<dyn DisplayBackend>,
     display: DisplayId,
@@ -120,6 +171,7 @@ pub struct Streamer {
     size_filter: gst::Element,
     stop_bus: Arc<AtomicBool>,
     layout: Mutex<Layout>,
+    input_tx: std::sync::mpsc::Sender<InputEvent>,
 }
 
 impl Streamer {
@@ -157,7 +209,10 @@ impl Streamer {
         let (w, h) = (layout.width, layout.height);
         let src = match source {
             FrameSource::PipeWire { node_id } => {
-                format!("pipewiresrc path={node_id} do-timestamp=true keepalive-time=250")
+                // always-copy is required with keepalive: without a private copy the
+                // repeated frame aliases a PipeWire buffer that is already being
+                // overwritten, which shows stale or half-updated content.
+                format!("pipewiresrc path={node_id} do-timestamp=true keepalive-time=250 always-copy=true")
             }
         };
         let desc = format!(
@@ -211,7 +266,61 @@ impl Streamer {
         }
 
         pipeline.set_state(gst::State::Playing).context("pipeline would not start")?;
-        let this = Self { backend, display, pipeline, webrtc, size_filter, stop_bus, layout: Mutex::new(layout) };
+        // Input runs on its own thread so a slow D-Bus call never blocks the
+        // WebSocket task, and bursts can be coalesced.
+        let (input_tx, input_rx) = std::sync::mpsc::channel::<InputEvent>();
+        {
+            let backend = backend.clone();
+            std::thread::spawn(move || {
+                // Mutter creates its virtual touch device lazily and drops the very
+                // first touch of a session, which would swallow the user's first
+                // tap. Spend that touch now on the monitor's top-left corner, which
+                // is empty because the monitor has only just been created.
+                let _ = backend.inject(display, &InputEvent::TouchDown { slot: 0, x: 0.0, y: 0.0 });
+                let _ = backend.inject(display, &InputEvent::TouchUp { slot: 0 });
+
+                // After the pointer stops, send its position again a few times:
+                // Mutter does not always draw a frame for the very last cursor move,
+                // which would leave the cursor drawn at a stale spot. The middle
+                // send is one logical pixel off so it counts as a real change.
+                let mut resend: Option<(InputEvent, u8)> = None;
+                const SETTLE_MS: [u64; 3] = [30, 70, 150];
+                loop {
+                    let first = match resend.take() {
+                        Some((last, step)) => {
+                            match input_rx.recv_timeout(Duration::from_millis(SETTLE_MS[step as usize])) {
+                                Ok(ev) => ev,
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                    let ev = match (&last, step) {
+                                        (InputEvent::PointerMove { x, y }, 1) => InputEvent::PointerMove { x: x + 1.0, y: *y },
+                                        _ => last.clone(),
+                                    };
+                                    let _ = backend.inject(display, &ev);
+                                    if (step as usize) + 1 < SETTLE_MS.len() {
+                                        resend = Some((last, step + 1));
+                                    }
+                                    continue;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        None => match input_rx.recv() {
+                            Ok(ev) => ev,
+                            Err(_) => break,
+                        },
+                    };
+                    let mut batch = vec![first];
+                    batch.extend(input_rx.try_iter());
+                    for ev in coalesce(batch) {
+                        if let Err(e) = backend.inject(display, &ev) {
+                            tracing::warn!("input not delivered: {e:#}");
+                        }
+                        resend = matches!(ev, InputEvent::PointerMove { .. }).then(|| (ev.clone(), 0));
+                    }
+                }
+            });
+        }
+        let this = Self { backend, display, pipeline, webrtc, size_filter, stop_bus, layout: Mutex::new(layout), input_tx };
         this.create_offer(tx);
         Ok(this)
     }
@@ -361,6 +470,25 @@ impl Streamer {
                 tracing::warn!("could not set the monitor scale: {e:#}");
             }
         });
+    }
+
+    /// Forward a touch/pointer event from the device to its monitor.
+    pub fn input(&self, ev: WireInput) {
+        let l = *self.layout.lock().unwrap();
+        let (w, h) = (l.width as f64, l.height as f64);
+        // Stay strictly inside the monitor: the last pixel can fall off the edge.
+        let px = |v: f64| v.clamp(0.0, 1.0) * (w - 1.0);
+        let py = |v: f64| v.clamp(0.0, 1.0) * (h - 1.0);
+        let event = match ev {
+            WireInput::PointerMove { x, y } => InputEvent::PointerMove { x: px(x), y: py(y) },
+            WireInput::PointerButton { button, pressed } => InputEvent::PointerButton { button, pressed },
+            WireInput::Scroll { dx, dy } => InputEvent::Scroll { dx, dy },
+            WireInput::TouchDown { slot, x, y } => InputEvent::TouchDown { slot, x: px(x), y: py(y) },
+            WireInput::TouchMove { slot, x, y } => InputEvent::TouchMove { slot, x: px(x), y: py(y) },
+            WireInput::TouchUp { slot } => InputEvent::TouchUp { slot },
+        };
+        tracing::trace!("input {event:?}");
+        let _ = self.input_tx.send(event);
     }
 
     /// The device rotated or resized: renegotiate the capture size in place.
