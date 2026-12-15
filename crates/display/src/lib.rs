@@ -49,6 +49,19 @@ pub struct CreatedDisplay {
     pub source: FrameSource,
 }
 
+/// A window on the PC that can be sent to a device's monitor.
+#[derive(Clone, Debug, Serialize)]
+pub struct WindowInfo {
+    /// Stable for as long as the window exists; what `move_window` takes.
+    pub id: u64,
+    pub title: String,
+    /// Application name.
+    pub app: String,
+    /// The device monitor the window is on now, if it is on one of ours.
+    pub on_display: Option<DisplayId>,
+    pub minimized: bool,
+}
+
 pub trait DisplayBackend: Send + Sync {
     /// Create a new virtual monitor. It must appear in the OS display settings
     /// as a real extended monitor.
@@ -65,6 +78,17 @@ pub trait DisplayBackend: Send + Sync {
     fn destroy(&self, id: DisplayId) -> anyhow::Result<()>;
     /// Inject input so it lands on this specific monitor.
     fn inject(&self, id: DisplayId, event: &InputEvent) -> anyhow::Result<()>;
+    /// Windows currently open on the PC, for the admin to pick from. Backends that
+    /// cannot do this say why in the error.
+    fn list_windows(&self) -> anyhow::Result<Vec<WindowInfo>> {
+        anyhow::bail!("choosing windows is not supported on this system")
+    }
+    /// Move a window onto a device's monitor (`Some`), or back to the PC's main
+    /// monitor (`None`). With `fill` the window is made to fill the monitor, which
+    /// suits a phone or tablet screen.
+    fn move_window(&self, _window: u64, _to: Option<DisplayId>, _fill: bool) -> anyhow::Result<()> {
+        anyhow::bail!("choosing windows is not supported on this system")
+    }
     /// Called once, on the input thread, when the display's stream is running and
     /// input is about to be accepted. For backends that need to warm up input.
     fn session_ready(&self, _id: DisplayId) {}

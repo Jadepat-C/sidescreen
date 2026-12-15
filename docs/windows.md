@@ -41,6 +41,11 @@ fix things on first contact.
   "has no WxH mode" warning. It is the planned stream size, which is the
   device's screen scaled to the encoder budget, not its native resolution.
 
+## Choosing windows
+
+The admin page lists top-level windows (the ones Alt+Tab shows) and can send one to a
+device's monitor or back. This is implemented with `SetWindowPos` and is type-checked only.
+
 ## Known gaps
 
 * **A crash leaves the virtual monitor attached.** Display changes are saved

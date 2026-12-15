@@ -13,10 +13,10 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use pairing::{DeviceInfo, DeviceView, Registry, ServerMsg};
-use sidescreen_display::DisplayBackend;
+use sidescreen_display::{DisplayBackend, DisplayId};
 use stream::{Streamer, WireInput};
-use serde::Deserialize;
-use std::{net::SocketAddr, sync::Arc};
+use serde::{Deserialize, Serialize};
+use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use tokio::sync::{mpsc, Mutex};
 
 const CLIENT_HTML: &str = include_str!("../web/index.html");
@@ -28,6 +28,8 @@ struct App {
     /// None when this OS/desktop has no usable display backend; pairing still
     /// works, streaming reports an error to the device.
     backend: Option<Arc<dyn DisplayBackend>>,
+    /// Device id -> the monitor it is streaming. Lets the admin send windows to a device.
+    streaming: Arc<std::sync::Mutex<HashMap<u64, DisplayId>>>,
 }
 
 #[derive(Deserialize)]
@@ -79,12 +81,105 @@ async fn admin_page(ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Result<Html<&
     Ok(Html(ADMIN_HTML))
 }
 
+#[derive(Serialize)]
+struct DeviceOut {
+    #[serde(flatten)]
+    view: DeviceView,
+    /// Has a monitor right now, so windows can be sent to it.
+    streaming: bool,
+}
+
 async fn list_devices(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     State(app): State<App>,
-) -> Result<Json<Vec<DeviceView>>, Response> {
+) -> Result<Json<Vec<DeviceOut>>, Response> {
     require_local(addr)?;
-    Ok(Json(app.reg.lock().await.list()))
+    let streaming = app.streaming.lock().unwrap().clone();
+    let devices = app.reg.lock().await.list();
+    Ok(Json(devices.into_iter().map(|view| DeviceOut { streaming: streaming.contains_key(&view.id), view }).collect()))
+}
+
+#[derive(Serialize)]
+struct WindowOut {
+    id: u64,
+    title: String,
+    app: String,
+    minimized: bool,
+    /// The device whose monitor the window is on, if any.
+    device: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct WindowsOut {
+    available: bool,
+    /// Why windows cannot be listed, for the admin to show.
+    error: Option<String>,
+    windows: Vec<WindowOut>,
+}
+
+async fn list_windows(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(app): State<App>,
+) -> Result<Json<WindowsOut>, Response> {
+    require_local(addr)?;
+    let unavailable = |why: String| Json(WindowsOut { available: false, error: Some(why), windows: vec![] });
+    let Some(backend) = app.backend.clone() else {
+        return Ok(unavailable("this PC has no supported display backend".into()));
+    };
+    let streaming = app.streaming.lock().unwrap().clone();
+    match tokio::task::spawn_blocking(move || backend.list_windows()).await {
+        Ok(Ok(list)) => Ok(Json(WindowsOut {
+            available: true,
+            error: None,
+            windows: list
+                .into_iter()
+                .map(|w| WindowOut {
+                    id: w.id,
+                    title: w.title,
+                    app: w.app,
+                    minimized: w.minimized,
+                    device: w
+                        .on_display
+                        .and_then(|d| streaming.iter().find(|(_, shown)| **shown == d).map(|(dev, _)| *dev)),
+                })
+                .collect(),
+        })),
+        Ok(Err(e)) => Ok(unavailable(format!("{e:#}"))),
+        Err(e) => Ok(unavailable(format!("window listing failed: {e}"))),
+    }
+}
+
+#[derive(Deserialize)]
+struct MoveBody {
+    /// The device to send the window to; none sends it back to the PC's main monitor.
+    device: Option<u64>,
+}
+
+async fn move_window(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(app): State<App>,
+    Path(window): Path<u64>,
+    Json(body): Json<MoveBody>,
+) -> Result<StatusCode, Response> {
+    require_local(addr)?;
+    let bad = |m: String| (StatusCode::BAD_REQUEST, m).into_response();
+    let backend = app.backend.clone().ok_or_else(|| bad("this PC has no supported display backend".into()))?;
+    let to = match body.device {
+        Some(dev) => Some(
+            app.streaming
+                .lock()
+                .unwrap()
+                .get(&dev)
+                .copied()
+                .ok_or_else(|| bad("that device is not showing a monitor right now".into()))?,
+        ),
+        None => None,
+    };
+    match tokio::task::spawn_blocking(move || backend.move_window(window, to, to.is_some())).await {
+        Ok(Ok(())) => Ok(StatusCode::NO_CONTENT),
+        Ok(Err(e)) => Err(bad(format!("{e:#}"))),
+        Err(e) => Err(bad(format!("move failed: {e}"))),
+    }
 }
 
 async fn pair_device(
@@ -163,7 +258,10 @@ async fn handle_ws(socket: WebSocket, app: App) {
                 };
                 let tx2 = tx.clone();
                 match tokio::task::spawn_blocking(move || Streamer::start(backend, &info, tx2)).await {
-                    Ok(Ok(s)) => streamer = Some(Arc::new(s)),
+                    Ok(Ok(s)) => {
+                        app.streaming.lock().unwrap().insert(id, s.display());
+                        streamer = Some(Arc::new(s));
+                    }
                     Ok(Err(e)) => {
                         tracing::error!("could not start the stream: {e:#}");
                         let _ = tx.send(ServerMsg::Error { message: format!("{e:#}") });
@@ -198,6 +296,10 @@ async fn handle_ws(socket: WebSocket, app: App) {
         }
     }
 
+    if let Some(id) = id {
+        // No longer a target for windows, before its monitor goes away.
+        app.streaming.lock().unwrap().remove(&id);
+    }
     if let Some(s) = streamer.take() {
         // Only this task holds the Arc, so we can take ownership to stop it.
         if let Ok(s) = Arc::try_unwrap(s) {
@@ -251,7 +353,7 @@ async fn main() -> anyhow::Result<()> {
     let port: u16 = std::env::var("SIDESCREEN_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(3070);
     stream::init()?;
     let backend = make_backend();
-    let app_state = App { reg: Arc::new(Mutex::new(Registry::load())), backend };
+    let app_state = App { reg: Arc::new(Mutex::new(Registry::load())), backend, streaming: Default::default() };
 
     let router = Router::new()
         .route("/", get(client_page))
@@ -260,6 +362,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/devices", get(list_devices))
         .route("/api/devices/{id}/pair", post(pair_device))
         .route("/api/devices/{id}/confirm", post(confirm_device))
+        .route("/api/windows", get(list_windows))
+        .route("/api/windows/{id}/move", post(move_window))
         .with_state(app_state);
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;

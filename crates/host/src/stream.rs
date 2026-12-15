@@ -526,6 +526,10 @@ impl Streamer {
         });
     }
 
+    pub fn display(&self) -> DisplayId {
+        self.display
+    }
+
     pub fn force_keyframe(&self) {
         if let Some(enc) = self.pipeline.by_name("enc") {
             force_keyframe(&enc);

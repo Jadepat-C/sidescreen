@@ -9,7 +9,7 @@
 //! cannot leave stray monitors behind.
 
 use anyhow::{anyhow, bail, Context, Result};
-use sidescreen_display::{
+use sidescreen_display::{WindowInfo, 
     CreatedDisplay, DisplayBackend, DisplayId, DisplaySpec, FrameSource, InputEvent,
 };
 use std::{
@@ -78,6 +78,37 @@ trait DisplayConfig {
         properties: HashMap<&str, Value<'_>>,
     ) -> zbus::Result<()>;
 }
+
+/// The Sidescreen GNOME Shell extension (extensions/gnome/sidescreen@local), the only
+/// way on Wayland to list and move other programs' windows.
+#[proxy(
+    interface = "org.sidescreen.Windows",
+    default_service = "org.sidescreen.Shell",
+    default_path = "/org/sidescreen/Windows"
+)]
+trait SidescreenShell {
+    fn version(&self) -> zbus::Result<u32>;
+    fn list_windows(&self) -> zbus::Result<String>;
+    fn move_to_point(&self, id: u64, x: i32, y: i32, fill: bool) -> zbus::Result<bool>;
+}
+
+#[derive(serde::Deserialize)]
+struct RawRect {
+    x: i32,
+    y: i32,
+}
+
+#[derive(serde::Deserialize)]
+struct RawWindow {
+    id: u64,
+    title: String,
+    app: String,
+    monitor: RawRect,
+    minimized: bool,
+}
+
+const EXTENSION_MISSING: &str = "The Sidescreen GNOME extension is not running. Install it from \
+extensions/gnome/sidescreen@local (see docs/gnome-extension.md), enable it, and log out and back in once.";
 
 const METHOD_TEMPORARY: u32 = 1; // not persisted: gone on logout, no confirmation dialog
 
@@ -325,6 +356,39 @@ impl LinuxBackend {
     }
 }
 
+impl LinuxBackend {
+    fn shell_extension(&self) -> Result<SidescreenShellProxyBlocking<'_>> {
+        let ext = SidescreenShellProxyBlocking::new(&self.conn)?;
+        match ext.version() {
+            Ok(_) => Ok(ext),
+            Err(e) if e.to_string().contains("ServiceUnknown") || e.to_string().contains("NameHasNoOwner") => {
+                bail!("{EXTENSION_MISSING}")
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Where each of our virtual monitors starts in the desktop layout, and where the
+    /// main (primary) monitor starts. The shell reports windows in the same space.
+    fn monitor_origins(&self) -> Result<(HashMap<DisplayId, (i32, i32)>, (i32, i32))> {
+        let state = DisplayConfigProxyBlocking::new(&self.conn)?.get_current_state()?;
+        let connectors = self.connectors.lock().unwrap();
+        let mut ours = HashMap::new();
+        let mut primary = (0, 0);
+        for (x, y, _, _, is_primary, mons, _) in &state.2 {
+            let Some(name) = mons.first().map(|m| m.0.as_str()) else { continue };
+            if is_virtual(name) {
+                if let Some((id, _)) = connectors.iter().find(|(_, c)| c.as_str() == name) {
+                    ours.insert(*id, (*x, *y));
+                }
+            } else if *is_primary {
+                primary = (*x, *y);
+            }
+        }
+        Ok((ours, primary))
+    }
+}
+
 impl DisplayBackend for LinuxBackend {
     fn create(&self, spec: &DisplaySpec) -> Result<CreatedDisplay> {
         self.remember_real_layout();
@@ -472,6 +536,37 @@ impl DisplayBackend for LinuxBackend {
             self.restore_layout();
         }
         Ok(())
+    }
+
+    fn list_windows(&self) -> Result<Vec<WindowInfo>> {
+        let ext = self.shell_extension()?;
+        let raw: Vec<RawWindow> = serde_json::from_str(&ext.list_windows()?).context("unreadable window list")?;
+        let (origins, _) = self.monitor_origins()?;
+        Ok(raw
+            .into_iter()
+            .map(|w| WindowInfo {
+                id: w.id,
+                title: w.title,
+                app: w.app,
+                on_display: origins.iter().find(|(_, o)| **o == (w.monitor.x, w.monitor.y)).map(|(id, _)| *id),
+                minimized: w.minimized,
+            })
+            .collect())
+    }
+
+    fn move_window(&self, window: u64, to: Option<DisplayId>, fill: bool) -> Result<()> {
+        let ext = self.shell_extension()?;
+        let (origins, primary) = self.monitor_origins()?;
+        let (x, y) = match to {
+            Some(id) => *origins.get(&id).ok_or_else(|| anyhow!("that device's monitor is not ready"))?,
+            None => primary,
+        };
+        // Aim a little inside the monitor's corner, not at the exact corner pixel.
+        if ext.move_to_point(window, x + 16, y + 16, fill)? {
+            Ok(())
+        } else {
+            bail!("that window has closed or cannot be moved")
+        }
     }
 
     fn session_ready(&self, id: DisplayId) {

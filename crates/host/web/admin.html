@@ -22,6 +22,11 @@
   input { width: 5.5rem; text-align: center; letter-spacing: .2em; }
   .paired { color: #34a853; }
   .err { color: #f28b82; font-size: .85rem; }
+  h2 { font-size: 1.1rem; margin: 2.25rem 0 .25rem; }
+  .actions { display: flex; flex-wrap: wrap; gap: .4rem; justify-content: flex-end; }
+  .on { color: #8ab4f8; white-space: nowrap; }
+  .ellip { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .note { color: #f28b82; font-size: .85rem; white-space: pre-wrap; margin: 0 0 .75rem; }
 </style>
 </head>
 <body>
@@ -30,6 +35,11 @@
   <p class="hint">Phones and tablets with the Sidescreen page open on this network appear here.</p>
   <ul id="list"></ul>
   <p id="empty" class="hint">None yet. Open the address shown in the terminal on your phone or tablet.</p>
+
+  <h2>Windows</h2>
+  <p class="hint" id="whint">Choose which window shows on a device's monitor.</p>
+  <p class="note" id="wnote"></p>
+  <ul id="wlist"></ul>
 </main>
 <script>
 const list = document.getElementById('list');
@@ -79,15 +89,90 @@ function row(d) {
   return li;
 }
 
+let devices = [];
+
 async function refresh(force) {
   if (editing && !force) return;
-  const devices = await (await fetch('/api/devices')).json();
+  devices = await (await fetch('/api/devices')).json();
   list.replaceChildren(...devices.map(row));
   empty.style.display = devices.length ? 'none' : '';
 }
 
-refresh(true);
+// ---- windows: send an open window to a device's monitor, or back to the PC ----
+const wlist = document.getElementById('wlist');
+const wnote = document.getElementById('wnote');
+const whint = document.getElementById('whint');
+let lastWindows = '', moveError = '';
+
+async function moveWindow(id, device) {
+  const r = await fetch(`/api/windows/${id}/move`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ device }),
+  });
+  moveError = r.ok ? '' : await r.text();
+  refreshWindows(true);
+}
+
+function windowRow(w, live) {
+  const li = document.createElement('li');
+  const info = document.createElement('div');
+  info.className = 'grow';
+  const title = document.createElement('div');
+  title.className = 'ellip';
+  title.textContent = w.title || '(untitled)';
+  const sub = document.createElement('div');
+  sub.className = 'sub ellip';
+  sub.textContent = w.app + (w.minimized ? ' · minimised' : '');
+  info.append(title, sub);
+  li.append(info);
+
+  const actions = document.createElement('div');
+  actions.className = 'actions';
+  if (w.device != null) {
+    const d = devices.find((x) => x.id === w.device);
+    const on = document.createElement('span');
+    on.className = 'on'; on.textContent = `On ${d ? d.name : 'a device'}`;
+    const back = document.createElement('button');
+    back.textContent = 'Back to PC'; back.onclick = () => moveWindow(w.id, null);
+    actions.append(on, back);
+  } else {
+    for (const d of live) {
+      const b = document.createElement('button');
+      b.textContent = `Send to ${d.name}`; b.onclick = () => moveWindow(w.id, d.id);
+      actions.append(b);
+    }
+  }
+  li.append(actions);
+  return li;
+}
+
+async function refreshWindows(force) {
+  let data;
+  try { data = await (await fetch('/api/windows')).json(); } catch { return; }
+  const live = devices.filter((d) => d.streaming);
+  const key = JSON.stringify([data, live.map((d) => [d.id, d.name])]);
+  if (!force && key === lastWindows) return;  // don't rebuild under the cursor
+  lastWindows = key;
+
+  if (!data.available) {
+    wnote.textContent = data.error || 'Windows are not available.';
+    wlist.replaceChildren();
+    return;
+  }
+  wnote.textContent = moveError;
+  whint.textContent = live.length
+    ? 'Choose which window shows on a device\'s monitor. Sending a window fills the device\'s screen with it.'
+    : 'Pair a device and open its page; it can then receive windows here.';
+  // Windows already on a device come first, then the rest alphabetically.
+  const sorted = [...data.windows].sort((a, b) =>
+    (b.device != null) - (a.device != null) || a.app.localeCompare(b.app) || a.title.localeCompare(b.title));
+  wlist.replaceChildren(...sorted.map((w) => windowRow(w, live)));
+}
+
+refresh(true).then(() => refreshWindows(true));
 setInterval(refresh, 1000);
+setInterval(refreshWindows, 2000);
 </script>
 </body>
 </html>

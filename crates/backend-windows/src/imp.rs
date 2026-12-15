@@ -1,5 +1,7 @@
 use anyhow::{anyhow, bail, Context, Result};
-use sidescreen_display::{CreatedDisplay, DisplayBackend, DisplayId, DisplaySpec, FrameSource, InputEvent};
+use sidescreen_display::{
+    CreatedDisplay, DisplayBackend, DisplayId, DisplaySpec, FrameSource, InputEvent, WindowInfo,
+};
 use std::{
     collections::HashMap,
     sync::{
@@ -10,16 +12,19 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    core::{BOOL, PCWSTR},
+    core::{BOOL, PCWSTR, PWSTR},
     Win32::{
-        Foundation::{LPARAM, POINT, RECT},
+        Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT},
         Graphics::Gdi::{
             ChangeDisplaySettingsExW, EnumDisplayDevicesW, EnumDisplayMonitors, EnumDisplaySettingsExW,
             GetMonitorInfoW, CDS_NORESET, CDS_UPDATEREGISTRY, DEVMODEW, DISPLAY_DEVICEW,
             DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICE_PRIMARY_DEVICE, DISP_CHANGE_SUCCESSFUL,
             DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION, ENUM_CURRENT_SETTINGS, HDC,
-            HMONITOR, MONITORINFOEXW,
+            HMONITOR, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint,
+            MonitorFromWindow,
         },
+        Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED},
+        System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION},
         UI::{
             HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2},
             Input::{
@@ -37,7 +42,10 @@ use windows::{
             },
 
             WindowsAndMessaging::{
-                GetSystemMetrics, PT_TOUCH, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+                EnumWindows, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
+                GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed,
+                SetForegroundWindow, SetWindowPos, ShowWindow, GWL_EXSTYLE, GW_OWNER, SWP_NOACTIVATE, SWP_NOZORDER,
+                SW_MAXIMIZE, SW_RESTORE, WS_EX_TOOLWINDOW, PT_TOUCH, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
                 SM_YVIRTUALSCREEN, TOUCH_FLAG_NONE, TOUCH_MASK_CONTACTAREA, TOUCH_MASK_ORIENTATION,
                 TOUCH_MASK_PRESSURE,
             },
@@ -224,6 +232,68 @@ fn monitor_handle(device: &str) -> Option<HMONITOR> {
         let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut search as *mut _ as isize));
     }
     search.found
+}
+
+// ---- windows ---------------------------------------------------------------------
+
+fn window_title(hwnd: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; len as usize + 1];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+/// The program's file name without ".exe", e.g. "chrome".
+fn window_app(hwnd: HWND) -> String {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    let Ok(process) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return String::new();
+    };
+    let mut buf = [0u16; 520];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len) }.is_ok();
+    unsafe { CloseHandle(process).ok() };
+    if !ok {
+        return String::new();
+    }
+    let path = String::from_utf16_lossy(&buf[..len as usize]);
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+    file.strip_suffix(".exe").unwrap_or(file).to_string()
+}
+
+/// Windows that show up in Alt+Tab: visible, titled, not a tool window, no owner and
+/// not a hidden "cloaked" one (other virtual desktops, suspended store apps).
+fn top_level_windows() -> Vec<HWND> {
+    unsafe extern "system" fn each(hwnd: HWND, data: LPARAM) -> BOOL {
+        let out = &mut *(data.0 as *mut Vec<HWND>);
+        let tool = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0;
+        let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.0.is_null());
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4);
+        if IsWindowVisible(hwnd).as_bool() && !tool && !owned && cloaked == 0 && GetWindowTextLengthW(hwnd) > 0 {
+            out.push(hwnd);
+        }
+        BOOL(1)
+    }
+    let mut out: Vec<HWND> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut _ as isize));
+    }
+    out
+}
+
+fn hwnd_of(id: u64) -> HWND {
+    HWND(id as usize as *mut core::ffi::c_void)
+}
+
+fn work_area(monitor: HMONITOR) -> Option<RECT> {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    unsafe { GetMonitorInfoW(monitor, &mut info as *mut _ as *mut _) }.as_bool().then_some(info.monitorInfo.rcWork)
 }
 
 // ---- backend -----------------------------------------------------------------------
@@ -444,6 +514,67 @@ impl DisplayBackend for WindowsBackend {
         dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_POSITION;
         apply_mode(&c.device, &dm).with_context(|| format!("could not detach {}", c.device))?;
         tracing::info!("released {}", c.device);
+        Ok(())
+    }
+
+    fn list_windows(&self) -> Result<Vec<WindowInfo>> {
+        let ours: Vec<(DisplayId, HMONITOR)> = self
+            .claimed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(id, c)| monitor_handle(&c.device).map(|m| (*id, m)))
+            .collect();
+        Ok(top_level_windows()
+            .into_iter()
+            .map(|hwnd| {
+                let on = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+                WindowInfo {
+                    id: hwnd.0 as usize as u64,
+                    title: window_title(hwnd),
+                    app: window_app(hwnd),
+                    on_display: ours.iter().find(|(_, m)| *m == on).map(|(id, _)| *id),
+                    minimized: unsafe { IsIconic(hwnd) }.as_bool(),
+                }
+            })
+            .collect())
+    }
+
+    fn move_window(&self, window: u64, to: Option<DisplayId>, fill: bool) -> Result<()> {
+        let hwnd = hwnd_of(window);
+        if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            bail!("that window has closed");
+        }
+        let monitor = match to {
+            Some(id) => {
+                let device = self.claimed.lock().unwrap().get(&id).map(|c| c.device.clone());
+                device.and_then(|d| monitor_handle(&d)).ok_or_else(|| anyhow!("that device's monitor is not ready"))?
+            }
+            None => unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) },
+        };
+        let area = work_area(monitor).ok_or_else(|| anyhow!("could not read the monitor's size"))?;
+
+        unsafe {
+            // A minimised or maximised window will not move, so restore it first.
+            if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            let (x, y, w, h) = if fill {
+                (area.left, area.top, area.right - area.left, area.bottom - area.top)
+            } else {
+                let mut r = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut r);
+                let (cw, ch) = ((r.right - r.left).min(area.right - area.left - 32), (r.bottom - r.top).min(area.bottom - area.top - 32));
+                (area.left + 16, area.top + 16, cw, ch)
+            };
+            SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE)
+                .map_err(|e| anyhow!("Windows would not move the window: {e}"))?;
+            if fill {
+                let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+            }
+            // Windows may refuse to take the foreground from another program; that is fine.
+            let _ = SetForegroundWindow(hwnd);
+        }
         Ok(())
     }
 

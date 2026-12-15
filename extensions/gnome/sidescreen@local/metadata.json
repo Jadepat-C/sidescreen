@@ -1,0 +1,7 @@
+{
+  "uuid": "sidescreen@local",
+  "name": "Sidescreen window control",
+  "description": "Lets the Sidescreen host list your windows and move them onto a phone or tablet monitor. It exposes a small D-Bus API on the session bus (org.sidescreen.Shell) and does nothing else.",
+  "shell-version": ["50"],
+  "version-name": "1"
+}
