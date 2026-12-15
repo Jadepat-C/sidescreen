@@ -34,6 +34,16 @@ const MAX_EDGE: f64 = 2560.0;
 /// seconds to sharpen, a few frames at a time. At about 30 fps it settles in about a
 /// second, and an unchanged picture costs only ~3% of one core.
 const KEEPALIVE_MS: u32 = 33;
+/// Frames between forced keyframes. At the idle repeat rate above, 120 meant a new
+/// keyframe every 4 s, and each one is coarser than the refined picture it replaces,
+/// so text visibly "breathed" on a still screen. Recovery after packet loss, a new
+/// connection or a page reload does not depend on this: those ask for a keyframe.
+const KEYFRAME_INTERVAL: u32 = 1800;
+/// A picture that has not changed for this long has finished sharpening. From then
+/// on, repeats are thinned to one every `IDLE_REPEAT_MS`: at the fast rate an idle
+/// screen costs about 3.5 Mbps (and the device keeps decoding), against 0.4 Mbps.
+const SETTLE_MS: u64 = 4_000;
+const IDLE_REPEAT_MS: u64 = 250;
 /// The encoder starts here and adapts between the limits using the device's
 /// RTCP loss/RTT reports (there is no congestion-control element available).
 const START_KBPS: u32 = 8_000;
@@ -54,6 +64,37 @@ struct Counters {
 struct Remote {
     rtt_ms: Option<f64>,
     loss: Option<f64>,
+}
+
+/// Decides which captured frames reach the encoder; see `SETTLE_MS`.
+#[derive(Default)]
+struct IdleFilter {
+    last: Vec<u8>,
+    changed_at: Option<Instant>,
+    passed_at: Option<Instant>,
+}
+
+impl IdleFilter {
+    fn keep(&mut self, frame: &[u8], now: Instant) -> bool {
+        if self.last.as_slice() != frame {
+            self.last.clear();
+            self.last.extend_from_slice(frame);
+            self.changed_at = Some(now);
+            self.passed_at = Some(now);
+            return true;
+        }
+        let settled = self
+            .changed_at
+            .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(SETTLE_MS));
+        let due = self
+            .passed_at
+            .map_or(true, |t| now.duration_since(t) >= Duration::from_millis(IDLE_REPEAT_MS));
+        if !settled || due {
+            self.passed_at = Some(now);
+            return true;
+        }
+        false
+    }
 }
 
 fn count_buffers(pad: gst::Pad, on_buffer: impl Fn(usize) + Send + Sync + 'static) {
@@ -244,7 +285,7 @@ impl Streamer {
              ! queue max-size-buffers=2 leaky=downstream \
              ! videoconvert ! video/x-raw,format=I420 \
              ! x264enc name=enc tune=zerolatency speed-preset=ultrafast bitrate={START_KBPS} \
-               vbv-buf-capacity=200 key-int-max=120 bframes=0 \
+               vbv-buf-capacity=200 key-int-max={KEYFRAME_INTERVAL} bframes=0 \
              ! video/x-h264,profile=constrained-baseline \
              ! h264parse name=parse config-interval=-1 \
              ! rtph264pay config-interval=-1 aggregate-mode=zero-latency pt=96 \
@@ -320,6 +361,25 @@ impl Streamer {
                 c.captured.fetch_add(1, Ordering::Relaxed);
             });
         }
+        // Fast repeats only help while the picture is still sharpening. Once the
+        // capture has been identical for SETTLE_MS, pass one frame per IDLE_REPEAT_MS
+        // and drop the rest. Any change passes at once and restarts the fast rate.
+        if let Some(pad) = size_filter.static_pad("src") {
+            let state = Mutex::new(IdleFilter::default());
+            pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+                let Some(gst::PadProbeData::Buffer(buf)) = &info.data else {
+                    return gst::PadProbeReturn::Ok;
+                };
+                let Ok(map) = buf.map_readable() else { return gst::PadProbeReturn::Ok };
+                let mut f = state.lock().unwrap();
+                if f.keep(map.as_slice(), Instant::now()) {
+                    gst::PadProbeReturn::Ok
+                } else {
+                    gst::PadProbeReturn::Drop
+                }
+            });
+        }
+
         if let Some(pad) = pipeline.by_name("parse").and_then(|e| e.static_pad("src")) {
             let c = counters.clone();
             count_buffers(pad, move |size| {
