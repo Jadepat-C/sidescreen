@@ -92,7 +92,35 @@ function render(status, code) {
   }
 }
 
+// Watchdog: a connection can be "connected" and still show nothing, for example when the
+// first full frame was sent before this device was listening. The desktop repeats frames
+// several times a second even when idle, so a few seconds without a decoded frame means
+// trouble. First ask the PC for a fresh full frame; if that does not help, reload once.
+let watchdog = null;
+function watchPicture(mine) {
+  clearInterval(watchdog);
+  let last = -1, since = Date.now(), asked = 0;
+  watchdog = setInterval(async () => {
+    if (pc !== mine) return clearInterval(watchdog);
+    if (document.hidden) { since = Date.now(); return; }  // hidden tabs stop decoding
+    let frames = 0;
+    for (const r of (await mine.getStats()).values()) {
+      if (r.type === 'inbound-rtp' && r.kind === 'video') frames = r.framesDecoded || 0;
+    }
+    if (frames !== last) { last = frames; since = Date.now(); asked = 0; return; }
+    const stalled = Date.now() - since;
+    if (stalled > 2000 + asked * 1000 && asked < 5) { asked++; send({ type: 'keyframe' }); }
+    if (stalled > 10000) {
+      clearInterval(watchdog);
+      const at = Number(sessionStorage.getItem('reloadedAt')) || 0;
+      if (Date.now() - at > 60000) { sessionStorage.setItem('reloadedAt', Date.now()); location.reload(); }
+      else $('err').textContent = 'No picture from the PC. Try reloading the page.';
+    }
+  }, 1000);
+}
+
 function closePeer() {
+  clearInterval(watchdog);
   if (pc) { pc.close(); pc = null; }
   pendingIce = [];
   $('video').srcObject = null;
@@ -113,18 +141,23 @@ async function onOffer(sdp) {
     const v = $('video');
     v.srcObject = e.streams[0] || new MediaStream([e.track]);
     v.play().catch(() => {});
+    if (pc === mine) watchPicture(mine);
   };
   pc.onconnectionstatechange = () => {
     if (pc !== mine) return;
     document.body.classList.toggle('live', pc.connectionState === 'connected');
     if (pc.connectionState === 'failed') $('err').textContent = 'Lost the video connection.';
   };
-  await pc.setRemoteDescription({ type: 'offer', sdp });
-  for (const c of pendingIce) await pc.addIceCandidate(c).catch(() => {});
-  pendingIce = [];
-  const answer = await pc.createAnswer();
-  await pc.setLocalDescription(answer);
-  send({ type: 'answer', sdp: pc.localDescription.sdp });
+  // Another offer can arrive while we await; always finish on our own connection.
+  await mine.setRemoteDescription({ type: 'offer', sdp });
+  if (pc !== mine) return;
+  const early = pendingIce; pendingIce = [];
+  for (const c of early) await mine.addIceCandidate(c).catch(() => {});
+  const answer = await mine.createAnswer();
+  if (pc !== mine) return;
+  await mine.setLocalDescription(answer);
+  if (pc !== mine) return;
+  send({ type: 'answer', sdp: mine.localDescription.sdp });
 }
 
 // ---- stats overlay: three-finger tap on the video, or open the page with ?stats ----

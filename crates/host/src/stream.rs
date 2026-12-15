@@ -234,6 +234,7 @@ impl Streamer {
         };
         let desc = format!(
             "{src} ! capsfilter name=size caps=\"video/x-raw,width={w},height={h}\" \
+             ! valve name=gate drop=true \
              ! queue max-size-buffers=2 leaky=downstream \
              ! videoconvert ! video/x-raw,format=I420 \
              ! x264enc name=enc tune=zerolatency speed-preset=ultrafast bitrate={START_KBPS} \
@@ -260,8 +261,50 @@ impl Streamer {
             None
         });
 
+        // The first frames are encoded before the device is connected and are lost. As
+        // soon as the connection is up, and again shortly after in case the first
+        // one was too early for the receiver, send a fresh full frame.
+        // The encoder stays idle behind a closed valve until then: a pipeline that
+        // runs into a webrtcbin with no connection backs up, and recovers badly once
+        // the device finally connects (seconds of frozen picture).
+        if let (Some(enc), Some(gate)) = (pipeline.by_name("enc"), pipeline.by_name("gate")) {
+            let weak = enc.downgrade();
+            webrtc.connect_notify(Some("connection-state"), move |w, _| {
+                let state = w.property::<gst_webrtc::WebRTCPeerConnectionState>("connection-state");
+                tracing::info!("webrtc connection: {state:?}");
+                if state != gst_webrtc::WebRTCPeerConnectionState::Connected {
+                    return;
+                }
+                gate.set_property("drop", false);
+                let weak = weak.clone();
+                std::thread::spawn(move || {
+                    for wait in [0u64, 300, 1000] {
+                        std::thread::sleep(Duration::from_millis(wait));
+                        match weak.upgrade() {
+                            Some(enc) => force_keyframe(&enc),
+                            None => return,
+                        }
+                    }
+                });
+            });
+        }
+
         let stop_bus = Arc::new(AtomicBool::new(false));
         Self::watch_bus(&pipeline, stop_bus.clone(), tx.clone());
+
+        // When the device connects, downstream caps settle and ask the capture source to
+        // renegotiate. That tears the capture stream down and reconnects it, and a still
+        // desktop then sends no new frame, so the device sees nothing until something
+        // moves. Our own size changes reconfigure the filter's *input* side, so they
+        // are unaffected; only requests arriving from downstream are dropped.
+        if let Some(pad) = size_filter.static_pad("src") {
+            pad.add_probe(gst::PadProbeType::EVENT_UPSTREAM, |_, info| match &info.data {
+                Some(gst::PadProbeData::Event(ev)) if ev.type_() == gst::EventType::Reconfigure => {
+                    gst::PadProbeReturn::Drop
+                }
+                _ => gst::PadProbeReturn::Ok,
+            });
+        }
 
         let counters = Arc::new(Counters::default());
         if let Some(pad) = size_filter.static_pad("src") {
@@ -483,6 +526,12 @@ impl Streamer {
         });
     }
 
+    pub fn force_keyframe(&self) {
+        if let Some(enc) = self.pipeline.by_name("enc") {
+            force_keyframe(&enc);
+        }
+    }
+
     /// Forward a touch/pointer event from the device to its monitor.
     pub fn input(&self, ev: WireInput) {
         let l = *self.layout.lock().unwrap();
@@ -531,6 +580,18 @@ impl Streamer {
         if let Err(e) = self.backend.destroy(self.display) {
             tracing::warn!("could not remove the virtual monitor: {e}");
         }
+    }
+}
+
+/// Ask the encoder for a full (IDR) frame with fresh parameter sets. A device that
+/// joins a still desktop would otherwise wait for the next scheduled keyframe, which
+/// on an idle screen can be many seconds away, and show nothing until then.
+fn force_keyframe(enc: &gst::Element) {
+    let ev = gst::event::CustomUpstream::new(
+        gst::Structure::builder("GstForceKeyUnit").field("all-headers", true).build(),
+    );
+    if let Some(pad) = enc.static_pad("src") {
+        pad.send_event(ev);
     }
 }
 

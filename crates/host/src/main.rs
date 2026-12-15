@@ -46,6 +46,8 @@ enum ClientMsg {
     Start,
     Answer { sdp: String },
     Ice { mline: u32, candidate: String },
+    /// The device has a connection but no picture: send a full frame now.
+    Keyframe,
     /// Touch/pointer input for the device's monitor.
     Input {
         #[serde(flatten)]
@@ -179,6 +181,11 @@ async fn handle_ws(socket: WebSocket, app: App) {
             ClientMsg::Ice { mline, candidate } => {
                 if let Some(s) = &streamer {
                     s.add_ice(mline, &candidate);
+                }
+            }
+            ClientMsg::Keyframe => {
+                if let Some(s) = &streamer {
+                    s.force_keyframe();
                 }
             }
             ClientMsg::Input { event } => {
