@@ -1,0 +1,46 @@
+//! Platform abstraction for virtual monitors.
+//!
+//! One implementation per OS (planned: `backend-linux` via Mutter
+//! ScreenCast/RemoteDesktop, `backend-windows` via an indirect display driver
+//! + DXGI capture). The host only talks to this trait.
+//!
+//! The frame source (PipeWire node / DXGI texture feed) is intentionally not
+//! part of the trait yet: it depends on how the GStreamer pipeline is wired
+//! and will be added in the streaming milestone.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DisplayId(pub u64);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DisplaySpec {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    /// Logical scale factor the OS should apply (the device's DPR, clamped).
+    pub scale: f64,
+}
+
+/// Input from the paired device, in the virtual monitor's own pixel space.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum InputEvent {
+    PointerMove { x: f64, y: f64 },
+    PointerButton { button: u8, pressed: bool },
+    Scroll { dx: f64, dy: f64 },
+    TouchDown { slot: u32, x: f64, y: f64 },
+    TouchMove { slot: u32, x: f64, y: f64 },
+    TouchUp { slot: u32 },
+}
+
+pub trait DisplayBackend: Send + Sync {
+    /// Create a new virtual monitor. It must appear in the OS display settings
+    /// as a real extended monitor.
+    fn create(&self, spec: &DisplaySpec) -> anyhow::Result<DisplayId>;
+    /// Change the monitor's resolution (device rotated / resized).
+    fn resize(&self, id: DisplayId, width: u32, height: u32) -> anyhow::Result<()>;
+    fn destroy(&self, id: DisplayId) -> anyhow::Result<()>;
+    /// Inject input so it lands on this specific monitor.
+    fn inject(&self, id: DisplayId, event: &InputEvent) -> anyhow::Result<()>;
+}

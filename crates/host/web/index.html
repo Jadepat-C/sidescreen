@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Sidescreen</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #0b0d10; color: #e8eaed;
+    font: 16px/1.4 system-ui, sans-serif; }
+  main { min-height: 100%; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 1rem; padding: 2rem; text-align: center; }
+  h1 { font-size: 1.1rem; font-weight: 600; margin: 0; letter-spacing: .02em; }
+  .state { color: #9aa0a6; max-width: 28ch; }
+  .code { font: 700 4rem/1 ui-monospace, monospace; letter-spacing: .25em; padding-left: .25em; }
+  input { background: #161a20; color: inherit; border: 1px solid #2a3038; border-radius: 8px;
+    padding: .5rem .75rem; font: inherit; text-align: center; width: 12rem; }
+  .dot { width: .6rem; height: .6rem; border-radius: 50%; background: #5f6368; display: inline-block; margin-right: .5rem; }
+  .ok .dot { background: #34a853; }
+</style>
+</head>
+<body>
+<main id="root">
+  <h1>Sidescreen</h1>
+  <div id="body" class="state">Connecting to your PC…</div>
+  <label class="state">This device is called
+    <input id="name" maxlength="32" autocomplete="off">
+  </label>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+const nameInput = $('name');
+nameInput.value = localStorage.getItem('name') ||
+  (Math.min(screen.width, screen.height) >= 600 ? 'Tablet' : 'Phone');
+
+let ws, retry = 500;
+
+function info() {
+  return {
+    name: nameInput.value.trim() || 'Device',
+    width: Math.round(screen.width * devicePixelRatio),
+    height: Math.round(screen.height * devicePixelRatio),
+    dpr: devicePixelRatio,
+    landscape: innerWidth > innerHeight,
+  };
+}
+
+function send(msg) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(msg)); }
+
+function render(status, code) {
+  const body = $('body');
+  body.className = 'state' + (status === 'paired' ? ' ok' : '');
+  if (status === 'waiting') {
+    body.textContent = 'Waiting for your PC. Select this device in the Sidescreen window on the PC.';
+  } else if (status === 'pairing') {
+    body.innerHTML = '<div>Enter this code on your PC</div><div class="code"></div>';
+    body.querySelector('.code').textContent = code;
+  } else if (status === 'paired') {
+    body.innerHTML = '<span class="dot"></span>Paired. Waiting for the display stream.';
+  } else {
+    body.textContent = 'Connecting to your PC…';
+  }
+}
+
+function connect() {
+  ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onopen = () => {
+    retry = 500;
+    send({ type: 'hello', token: localStorage.getItem('token'), ...info() });
+  };
+  ws.onmessage = (e) => {
+    const m = JSON.parse(e.data);
+    if (m.type !== 'status') return;
+    if (m.token) localStorage.setItem('token', m.token);
+    render(m.status, m.code);
+  };
+  ws.onclose = () => {
+    render('connecting');
+    setTimeout(connect, retry);
+    retry = Math.min(retry * 2, 5000);
+  };
+}
+
+const pushInfo = () => send({ type: 'info', ...info() });
+nameInput.addEventListener('change', () => { localStorage.setItem('name', nameInput.value); pushInfo(); });
+addEventListener('resize', pushInfo);
+addEventListener('orientationchange', pushInfo);
+
+connect();
+</script>
+</body>
+</html>

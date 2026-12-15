@@ -1,0 +1,8 @@
+[package]
+name = "sidescreen-display"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
