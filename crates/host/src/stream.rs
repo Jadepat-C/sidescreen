@@ -13,9 +13,12 @@ use gstreamer::prelude::*;
 use gstreamer_sdp as gst_sdp;
 use gstreamer_webrtc as gst_webrtc;
 use sidescreen_display::{DisplayBackend, DisplayId, DisplaySpec, FrameSource};
-use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -24,7 +27,36 @@ use tokio::sync::mpsc::UnboundedSender;
 /// close to it.
 const MAX_PIXELS: f64 = 2_800_000.0;
 const MAX_EDGE: f64 = 2560.0;
-const BITRATE_KBPS: u32 = 10_000;
+/// The encoder starts here and adapts between the limits using the device's
+/// RTCP loss/RTT reports (there is no congestion-control element available).
+const START_KBPS: u32 = 8_000;
+const MIN_KBPS: u32 = 1_500;
+const MAX_KBPS: u32 = 12_000;
+
+/// Counters fed by pad probes, read once a second by the stats loop.
+#[derive(Default)]
+struct Counters {
+    captured: AtomicU64,
+    encoded: AtomicU64,
+    bytes: AtomicU64,
+    max_frame: AtomicU32,
+}
+
+/// Latest receiver report for our video stream.
+#[derive(Default, Clone, Copy)]
+struct Remote {
+    rtt_ms: Option<f64>,
+    loss: Option<f64>,
+}
+
+fn count_buffers(pad: gst::Pad, on_buffer: impl Fn(usize) + Send + Sync + 'static) {
+    pad.add_probe(gst::PadProbeType::BUFFER, move |_, info| {
+        if let Some(gst::PadProbeData::Buffer(buf)) = &info.data {
+            on_buffer(buf.size());
+        }
+        gst::PadProbeReturn::Ok
+    });
+}
 
 /// Monitor size for a device: its orientation-aware pixel size, scaled down to
 /// the budget, with even dimensions (required by 4:2:0 video).
@@ -94,10 +126,10 @@ impl Streamer {
             "{src} ! capsfilter name=size caps=\"video/x-raw,width={w},height={h}\" \
              ! queue max-size-buffers=2 leaky=downstream \
              ! videoconvert ! video/x-raw,format=I420 \
-             ! x264enc tune=zerolatency speed-preset=ultrafast bitrate={BITRATE_KBPS} \
-               key-int-max=120 bframes=0 \
+             ! x264enc name=enc tune=zerolatency speed-preset=ultrafast bitrate={START_KBPS} \
+               vbv-buf-capacity=200 key-int-max=120 bframes=0 \
              ! video/x-h264,profile=constrained-baseline \
-             ! h264parse config-interval=-1 \
+             ! h264parse name=parse config-interval=-1 \
              ! rtph264pay config-interval=-1 aggregate-mode=zero-latency pt=96 \
              ! application/x-rtp,media=video,encoding-name=H264,payload=96,clock-rate=90000 \
              ! webrtcbin name=webrtc bundle-policy=max-bundle"
@@ -121,6 +153,25 @@ impl Streamer {
         let stop_bus = Arc::new(AtomicBool::new(false));
         Self::watch_bus(&pipeline, stop_bus.clone(), tx.clone());
 
+        let counters = Arc::new(Counters::default());
+        if let Some(pad) = size_filter.static_pad("src") {
+            let c = counters.clone();
+            count_buffers(pad, move |_| {
+                c.captured.fetch_add(1, Ordering::Relaxed);
+            });
+        }
+        if let Some(pad) = pipeline.by_name("parse").and_then(|e| e.static_pad("src")) {
+            let c = counters.clone();
+            count_buffers(pad, move |size| {
+                c.encoded.fetch_add(1, Ordering::Relaxed);
+                c.bytes.fetch_add(size as u64, Ordering::Relaxed);
+                c.max_frame.fetch_max(size as u32, Ordering::Relaxed);
+            });
+        }
+        if let Some(enc) = pipeline.by_name("enc") {
+            Self::spawn_stats_loop(&webrtc, &enc, counters, stop_bus.clone(), tx.clone());
+        }
+
         pipeline.set_state(gst::State::Playing).context("pipeline would not start")?;
         let this = Self { backend, display, pipeline, webrtc, size_filter, stop_bus };
         this.create_offer(tx);
@@ -136,6 +187,91 @@ impl Streamer {
                     tracing::error!("pipeline error: {} ({:?})", err.error(), err.debug());
                     let _ = tx.send(ServerMsg::Error { message: err.error().to_string() });
                     break;
+                }
+            }
+        });
+    }
+
+    /// Once a second: read the receiver report, adapt the bitrate, tell the
+    /// device (for its overlay) and log a line for debugging lag.
+    fn spawn_stats_loop(
+        webrtc: &gst::Element,
+        enc: &gst::Element,
+        counters: Arc<Counters>,
+        stop: Arc<AtomicBool>,
+        tx: UnboundedSender<ServerMsg>,
+    ) {
+        let webrtc = webrtc.downgrade();
+        let enc = enc.downgrade();
+        std::thread::spawn(move || {
+            let remote = Arc::new(Mutex::new(Remote::default()));
+            let mut target = START_KBPS;
+            let mut hold_until = Instant::now();
+            let mut last = Instant::now();
+            let mut tick = 0u32;
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_secs(1));
+                let (Some(webrtc), Some(enc)) = (webrtc.upgrade(), enc.upgrade()) else { break };
+
+                // Ask webrtcbin for fresh RTCP-derived stats; the reply lands in `remote`.
+                let sink = remote.clone();
+                let promise = gst::Promise::with_change_func(move |reply| {
+                    let Ok(Some(stats)) = reply else { return };
+                    for (_, value) in stats.iter() {
+                        let Ok(s) = value.get::<gst::Structure>() else { continue };
+                        if s.get::<gst_webrtc::WebRTCStatsType>("type").ok()
+                            != Some(gst_webrtc::WebRTCStatsType::RemoteInboundRtp)
+                        {
+                            continue;
+                        }
+                        let mut r = sink.lock().unwrap();
+                        r.rtt_ms = s.get::<f64>("round-trip-time").ok().map(|v| v * 1000.0);
+                        r.loss = s.get::<f64>("fraction-lost").ok();
+                    }
+                });
+                webrtc.emit_by_name::<()>("get-stats", &[&None::<gst::Pad>, &promise]);
+
+                let secs = last.elapsed().as_secs_f64().max(0.001);
+                last = Instant::now();
+                let captured = counters.captured.swap(0, Ordering::Relaxed) as f64 / secs;
+                let encoded = counters.encoded.swap(0, Ordering::Relaxed) as f64 / secs;
+                let kbps = (counters.bytes.swap(0, Ordering::Relaxed) as f64 * 8.0 / 1000.0 / secs) as u32;
+                let max_frame_kb = counters.max_frame.swap(0, Ordering::Relaxed) / 1024;
+                let r = *remote.lock().unwrap();
+
+                // Back off fast on loss or a growing RTT, creep back up when clean.
+                let bad = r.loss.is_some_and(|l| l > 0.04) || r.rtt_ms.is_some_and(|t| t > 200.0);
+                let clean = r.loss.is_some_and(|l| l < 0.01) && r.rtt_ms.is_some_and(|t| t < 100.0);
+                let before = target;
+                if bad {
+                    target = (target * 7 / 10).max(MIN_KBPS);
+                    hold_until = Instant::now() + Duration::from_secs(4);
+                } else if clean && Instant::now() >= hold_until && kbps * 10 >= target * 6 {
+                    // Only raise the limit when the stream is actually using most of it.
+                    target = (target + target / 16).min(MAX_KBPS);
+                }
+                if target != before {
+                    enc.set_property("bitrate", target);
+                    tracing::info!("bitrate {before} -> {target} kbps (loss {:?}, rtt {:?} ms)", r.loss, r.rtt_ms);
+                }
+
+                let _ = tx.send(ServerMsg::Stats {
+                    capture_fps: captured,
+                    encode_fps: encoded,
+                    kbps,
+                    target_kbps: target,
+                    max_frame_kb,
+                    rtt_ms: r.rtt_ms,
+                    loss_pct: r.loss.map(|l| l * 100.0),
+                });
+                tick += 1;
+                if tick % 5 == 0 {
+                    tracing::info!(
+                        "stream: capture {captured:.0} fps, encode {encoded:.0} fps, {kbps} kbps (target {target}), \
+                         biggest frame {max_frame_kb} KB, rtt {:?} ms, loss {:?}%",
+                        r.rtt_ms.map(|v| v.round()),
+                        r.loss.map(|l| (l * 1000.0).round() / 10.0),
+                    );
                 }
             }
         });

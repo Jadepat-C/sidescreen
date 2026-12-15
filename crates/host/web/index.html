@@ -25,10 +25,15 @@
   body.live #video { display: block; }
   body.live main { display: none; }
   #err { color: #f28b82; max-width: 32ch; }
+  #stats { position: fixed; left: 8px; top: 8px; z-index: 10; display: none; pointer-events: none;
+    background: rgba(0,0,0,.72); color: #9ef0a8; font: 12px/1.35 ui-monospace, monospace;
+    padding: 6px 8px; border-radius: 6px; white-space: pre; }
+  #stats.on { display: block; }
 </style>
 </head>
 <body>
 <video id="video" autoplay muted playsinline disablepictureinpicture></video>
+<div id="stats"></div>
 <main id="root">
   <h1>Sidescreen</h1>
   <div id="body" class="state">Connecting to your PC…</div>
@@ -117,6 +122,47 @@ async function onOffer(sdp) {
   send({ type: 'answer', sdp: pc.localDescription.sdp });
 }
 
+// ---- stats overlay: two-finger tap on the video, or open the page with ?stats ----
+let hostStats = null, prev = null, statsOn = new URLSearchParams(location.search).has('stats');
+const fmt = (v, d = 0) => (v == null || Number.isNaN(v) ? '–' : Number(v).toFixed(d));
+
+function toggleStats() { statsOn = !statsOn; $('stats').classList.toggle('on', statsOn); if (!statsOn) prev = null; }
+$('stats').classList.toggle('on', statsOn);
+$('video').addEventListener('touchstart', (e) => { if (e.touches.length === 2) { e.preventDefault(); toggleStats(); } }, { passive: false });
+
+async function sampleStats() {
+  if (!statsOn || !pc) return;
+  const all = await pc.getStats();
+  let inb, pair; const byId = {};
+  all.forEach((r) => { byId[r.id] = r; if (r.type === 'inbound-rtp' && r.kind === 'video') inb = r;
+    if (r.type === 'candidate-pair' && (r.nominated || r.state === 'succeeded') && r.selected !== false) pair = pair && !r.nominated ? pair : r; });
+  if (!inb) return;
+  const now = performance.now();
+  const cur = { t: now, frames: inb.framesDecoded, bytes: inb.bytesReceived, jb: inb.jitterBufferDelay, jbn: inb.jitterBufferEmittedCount,
+    dec: inb.totalDecodeTime, lost: inb.packetsLost, nack: inb.nackCount, pli: inb.pliCount, freeze: inb.freezeCount };
+  let out = `${inb.frameWidth}x${inb.frameHeight}  decoder: ${inb.decoderImplementation || '?'}\n`;
+  if (prev) {
+    const dt = (cur.t - prev.t) / 1000, df = cur.frames - prev.frames, dj = cur.jbn - prev.jbn;
+    out += `device  fps ${fmt(df / dt)}  ${fmt((cur.bytes - prev.bytes) * 8 / 1000 / dt)} kbps\n`;
+    out += `        jitter-buffer ${dj ? fmt((cur.jb - prev.jb) / dj * 1000) : '–'} ms  decode ${df ? fmt((cur.dec - prev.dec) / df * 1000, 1) : '–'} ms\n`;
+    out += `        lost +${cur.lost - prev.lost}  nack +${cur.nack - prev.nack}  pli +${cur.pli - prev.pli}  freezes +${(cur.freeze || 0) - (prev.freeze || 0)}\n`;
+  }
+  prev = cur;
+  if (hostStats) {
+    const h = hostStats;
+    out += `host    capture ${fmt(h.capture_fps)} fps  encode ${fmt(h.encode_fps)} fps\n`;
+    out += `        ${h.kbps} kbps (target ${h.target_kbps})  biggest frame ${h.max_frame_kb} KB\n`;
+    out += `        rtt ${fmt(h.rtt_ms)} ms  loss ${fmt(h.loss_pct, 1)} %\n`;
+  }
+  if (pair) {
+    const l = byId[pair.localCandidateId], r = byId[pair.remoteCandidateId];
+    out += `path    ${l?.networkType || '?'} ${l?.candidateType || '?'}/${r?.candidateType || '?'} ${r?.protocol || ''}`
+      + ` ${r?.address || r?.ip || '?'}:${r?.port || ''}  rtt ${fmt((pair.currentRoundTripTime || 0) * 1000)} ms`;
+  }
+  $('stats').textContent = out;
+}
+setInterval(() => sampleStats().catch(() => {}), 1000);
+
 function onIce(m) {
   const cand = { candidate: m.candidate, sdpMLineIndex: m.mline };
   if (pc && pc.remoteDescription) pc.addIceCandidate(cand).catch(() => {});
@@ -141,6 +187,7 @@ function connect() {
     const m = JSON.parse(e.data);
     if (m.type === 'offer') return onOffer(m.sdp);
     if (m.type === 'ice') return onIce(m);
+    if (m.type === 'stats') { hostStats = m; return; }
     if (m.type === 'error') { $('err').textContent = m.message; started = false; return; }
     if (m.type !== 'status') return;
     if (m.token) localStorage.setItem('token', m.token);

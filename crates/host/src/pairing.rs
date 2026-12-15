@@ -40,6 +40,16 @@ pub enum ServerMsg {
     /// Host ICE candidate.
     Ice { mline: u32, candidate: String },
     Error { message: String },
+    /// Host-side numbers for the device's stats overlay.
+    Stats {
+        capture_fps: f64,
+        encode_fps: f64,
+        kbps: u32,
+        target_kbps: u32,
+        max_frame_kb: u32,
+        rtt_ms: Option<f64>,
+        loss_pct: Option<f64>,
+    },
 }
 
 /// What the admin UI sees. Never includes the code or token.
