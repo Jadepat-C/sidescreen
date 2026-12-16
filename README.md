@@ -90,6 +90,21 @@ Then **log out and back in once**. Without it everything else still works, and t
 Windows section of the admin page tells you the extension is missing. Details are in
 [docs/gnome-extension.md](docs/gnome-extension.md).
 
+### Where the extra monitors go (GNOME)
+
+A new monitor appears to the right of your own. Drag it anywhere in **Settings, Displays**: to
+the left, above or below, and along the edge to where you want it. Sidescreen remembers the side
+and the offset for each device name. The arrangement stays when the device rotates or when other
+devices come and go, and it comes back the next time that device connects. It is stored in
+`~/.config/sidescreen/placement.json`.
+
+* Two devices with the same name share one place.
+* A device is placed against the block of your real monitors, not against another device.
+* If GNOME refuses an arrangement (this can happen with real monitors of different sizes), that
+  device goes back to the right of the real ones and the host logs a warning.
+* Rearranging your own real monitors while a device is connected is not remembered until the
+  next connection.
+
 ### If you added the page to your Home Screen
 
 The icon opens the address you saved, which breaks if the PC's IP changes. The page's **Options**
