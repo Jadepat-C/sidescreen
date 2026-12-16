@@ -75,8 +75,12 @@ function startStream() {
   send({ type: 'start' });
 }
 
+// An offer can still arrive just after the PC unpaired this device; don't build a connection for it.
+let isPaired = false;
+
 function render(status, code) {
   const body = $('body');
+  isPaired = status === 'paired';
   if (status === 'paired') startStream();
   else { started = false; closePeer(); }
   body.className = 'state' + (status === 'paired' ? ' ok' : '');
@@ -270,12 +274,15 @@ function connect() {
   };
   ws.onmessage = (e) => {
     const m = JSON.parse(e.data);
-    if (m.type === 'offer') return onOffer(m.sdp);
-    if (m.type === 'ice') return onIce(m);
+    if (m.type === 'offer') return isPaired && onOffer(m.sdp);
+    if (m.type === 'ice') return isPaired && onIce(m);
     if (m.type === 'stats') { hostStats = m; return; }
     if (m.type === 'error') { $('err').textContent = m.message; started = false; return; }
     if (m.type !== 'status') return;
     if (m.token) localStorage.setItem('token', m.token);
+    // "Waiting" while holding a token means the PC no longer knows it (unpaired there):
+    // forget it, so this device asks to be paired again instead of presenting a dead token.
+    if (m.status === 'waiting') localStorage.removeItem('token');
     $('err').textContent = '';
     render(m.status, m.code);
   };

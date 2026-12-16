@@ -12,7 +12,7 @@ use axum::{
     Json, Router,
 };
 use futures_util::{SinkExt, StreamExt};
-use pairing::{DeviceInfo, DeviceView, Registry, ServerMsg};
+use pairing::{Control, DeviceInfo, DeviceView, PairedView, Registry, ServerMsg};
 use sidescreen_display::{DisplayBackend, DisplayId};
 use stream::{Streamer, WireInput};
 use serde::{Deserialize, Serialize};
@@ -228,6 +228,29 @@ async fn confirm_device(
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())
 }
 
+async fn list_paired(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(app): State<App>,
+) -> Result<Json<Vec<PairedView>>, Response> {
+    require_local(addr)?;
+    Ok(Json(app.reg.lock().await.paired()))
+}
+
+/// Revoke a pairing, for a connected device or one that is offline.
+async fn unpair_device(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(app): State<App>,
+    Path(key): Path<String>,
+) -> Result<StatusCode, Response> {
+    require_local(addr)?;
+    app.reg
+        .lock()
+        .await
+        .unpair(&key)
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()).into_response())
+}
+
 async fn ws_handler(ws: WebSocketUpgrade, State(app): State<App>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_ws(socket, app))
 }
@@ -245,15 +268,29 @@ async fn handle_ws(socket: WebSocket, app: App) {
         }
     });
 
+    let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<Control>();
     let mut id: Option<u64> = None;
     let mut streamer: Option<Arc<Streamer>> = None;
-    while let Some(Ok(msg)) = stream.next().await {
+    loop {
+        let msg = tokio::select! {
+            m = stream.next() => match m {
+                Some(Ok(m)) => m,
+                _ => break,
+            },
+            // The PC revoked this device: drop its monitor and input at once, but keep the
+            // connection so the device shows "waiting" and can be paired again.
+            Some(Control::Unpaired) = ctl_rx.recv() => {
+                tracing::info!("device {} unpaired", id.unwrap_or(0));
+                stop_streaming(&app, id, &mut streamer).await;
+                continue;
+            }
+        };
         let Message::Text(text) = msg else { continue };
         let Ok(parsed) = serde_json::from_str::<ClientMsg>(&text) else { continue };
         match parsed {
             ClientMsg::Hello { token, info } if id.is_none() => {
                 tracing::info!("device connected: {} ({}x{})", info.name, info.width, info.height);
-                id = Some(app.reg.lock().await.register(info, token, tx.clone()));
+                id = Some(app.reg.lock().await.register(info, token, tx.clone(), ctl_tx.clone()));
             }
             ClientMsg::Info { info } => {
                 let Some(id) = id else { continue };
@@ -313,21 +350,26 @@ async fn handle_ws(socket: WebSocket, app: App) {
         }
     }
 
-    if let Some(id) = id {
-        // No longer a target for windows, before its monitor goes away.
-        app.streaming.lock().unwrap().remove(&id);
-    }
-    if let Some(s) = streamer.take() {
-        // Only this task holds the Arc, so we can take ownership to stop it.
-        if let Ok(s) = Arc::try_unwrap(s) {
-            let _ = tokio::task::spawn_blocking(move || s.stop()).await;
-        }
-    }
+    stop_streaming(&app, id, &mut streamer).await;
     if let Some(id) = id {
         app.reg.lock().await.remove(id);
         tracing::info!("device {id} disconnected");
     }
     writer.abort();
+}
+
+/// End a device's stream and its monitor, if it has one.
+async fn stop_streaming(app: &App, id: Option<u64>, streamer: &mut Option<Arc<Streamer>>) {
+    if let Some(id) = id {
+        // No longer a target for windows, before its monitor goes away.
+        app.streaming.lock().unwrap().remove(&id);
+    }
+    if let Some(s) = streamer.take() {
+        // Only the connection task holds the Arc, so we can take ownership to stop it.
+        if let Ok(s) = Arc::try_unwrap(s) {
+            let _ = tokio::task::spawn_blocking(move || s.stop()).await;
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -400,6 +442,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/devices", get(list_devices))
         .route("/api/devices/{id}/pair", post(pair_device))
         .route("/api/devices/{id}/confirm", post(confirm_device))
+        .route("/api/paired", get(list_paired))
+        .route("/api/paired/{key}/unpair", post(unpair_device))
         .route("/api/windows", get(list_windows))
         .route("/api/windows/{id}/move", post(move_window))
         .with_state(app_state);

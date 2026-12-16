@@ -49,6 +49,12 @@
   <ul id="list"></ul>
   <p id="empty" class="hint">None yet. Open the address above on your phone or tablet.</p>
 
+  <section id="offline" hidden>
+    <h2>Paired, not connected</h2>
+    <p class="hint">These devices are paired but don't have the page open. Forget one to remove its pairing, for example for a lost phone.</p>
+    <ul id="olist"></ul>
+  </section>
+
   <h2>Windows</h2>
   <p class="hint" id="whint">Choose which window shows on a device's monitor.</p>
   <p class="note" id="wnote"></p>
@@ -65,6 +71,13 @@ const list = document.getElementById('list');
 const empty = document.getElementById('empty');
 let editing = false;  // don't redraw while the user is typing a code
 const errors = {};
+
+async function unpair(key, label, id) {
+  if (!confirm(`Unpair ${label}? Its monitor closes and it must be paired again to reconnect.`)) return;
+  const r = await fetch(`/api/paired/${key}/unpair`, { method: 'POST' });
+  errors[id ?? key] = r.ok ? '' : await r.text();
+  refresh(true);
+}
 
 async function act(id, path, body) {
   const r = await fetch(`/api/devices/${id}/${path}`, {
@@ -104,6 +117,10 @@ function row(d) {
     li.append(inp, b);
   } else {
     const s = document.createElement('span'); s.className = 'paired'; s.textContent = 'Paired'; li.append(s);
+    if (d.key) {
+      const b = document.createElement('button'); b.textContent = 'Unpair';
+      b.onclick = () => unpair(d.key, d.name, d.id); li.append(b);
+    }
   }
   return li;
 }
@@ -115,6 +132,25 @@ async function refresh(force) {
   devices = await (await fetch('/api/devices')).json();
   list.replaceChildren(...devices.map(row));
   empty.style.display = devices.length ? 'none' : '';
+  const away = (await (await fetch('/api/paired')).json()).filter((p) => !p.online);
+  document.getElementById('offline').hidden = !away.length;
+  document.getElementById('olist').replaceChildren(...away.map(offlineRow));
+}
+
+function offlineRow(p) {
+  const li = document.createElement('li');
+  const info = document.createElement('div');
+  info.className = 'grow';
+  const title = document.createElement('div');
+  title.textContent = p.name;
+  info.append(title);
+  if (errors[p.key]) {
+    const e = document.createElement('div'); e.className = 'err'; e.textContent = errors[p.key]; info.append(e);
+  }
+  const b = document.createElement('button'); b.textContent = 'Forget';
+  b.onclick = () => unpair(p.key, p.name);
+  li.append(info, b);
+  return li;
 }
 
 // ---- windows: send an open window to a device's monitor, or back to the PC ----
