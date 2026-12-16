@@ -57,6 +57,7 @@ assets = [
   { source = "README.md", dest = "/usr/share/doc/sidescreen/README.md", mode = "644", doc = true },
   { source = "docs/gnome-extension.md", dest = "/usr/share/doc/sidescreen/gnome-extension.md", mode = "644", doc = true },
   { source = "docs/windows.md", dest = "/usr/share/doc/sidescreen/windows.md", mode = "644", doc = true },
+  { source = "docs/stable-address.md", dest = "/usr/share/doc/sidescreen/stable-address.md", mode = "644", doc = true },
   { source = "LICENSE", dest = "/usr/share/licenses/sidescreen/LICENSE", mode = "644", license = true },
 ]
 post_install_script = """\

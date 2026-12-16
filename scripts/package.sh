@@ -21,7 +21,7 @@ mkdir -p "$pkg/extensions/gnome" "$pkg/docs"
 install -m 755 target/release/sidescreen "$pkg/sidescreen"
 strip "$pkg/sidescreen"
 cp README.md LICENSE "$pkg/"
-cp docs/gnome-extension.md docs/windows.md "$pkg/docs/"
+cp docs/gnome-extension.md docs/windows.md docs/stable-address.md "$pkg/docs/"
 cp extensions/gnome/install.sh "$pkg/extensions/gnome/"
 cp -r extensions/gnome/sidescreen@local "$pkg/extensions/gnome/"
 
