@@ -23,15 +23,16 @@ the page has a test:
 
 If the test fails there are two usual causes.
 
-**The PC's firewall blocks name lookups.** On Fedora and other firewalld systems:
+**The PC's firewall blocks name lookups.** They use UDP port 5353. With firewalld, run
+`firewall-cmd --list-all`: it is allowed if the active zone lists the `mdns` service, or a UDP port range
+that contains 5353 (for example `1025-65535/udp`, which Fedora Workstation opens). If it is not allowed:
 
 ```
 sudo firewall-cmd --permanent --add-service=mdns
 sudo firewall-cmd --reload
 ```
 
-Check this first: run `firewall-cmd --list-services`, and if `mdns` is missing from the list for your
-active zone, the command above adds it.
+Do this only if the test fails, because on many setups it is already open.
 
 **The device can't look up `.local` names.** Some Android versions can't. Use the next
 fix there.
@@ -40,9 +41,12 @@ fix there.
 
 In your router's DHCP settings, reserve the PC's current IP for the PC. The admin
 page shows the IP and the PC's hardware address, which is what routers ask for.
-This works for every device and needs nothing from the PC. If the PC uses a private
-(randomised) Wi-Fi address, the reservation only holds while that address stays the
-same for that network.
+This works for every device and needs nothing from the PC.
+
+Use the hardware address the admin page shows, not the one printed on the network
+card: many systems present a private address on Wi-Fi, and that is the one your router
+sees. It only holds if the system keeps using the same one for that network. On
+NetworkManager the default `stable-ssid` does, and `random` does not.
 
 ## Pairing is per address
 

@@ -54,10 +54,11 @@
     <p>This PC gets its address from your router, so it can change. A phone's home-screen app then stops
       loading. Two fixes; either is enough.</p>
     <p><b>1. Use the PC's name.</b> <span id="nameline"></span> Open <i>Options</i> on a device, which has a
-      <i>Test</i> button that checks whether that device can reach the name. If it can't, allow name lookups
-      (mDNS) through this PC's firewall. On Fedora and other firewalld systems:
-      <code>sudo firewall-cmd --permanent --add-service=mdns</code> then <code>sudo firewall-cmd --reload</code>.
-      Some Android versions can't look up <code>.local</code> names at all; use fix 2 there.</p>
+      <i>Test</i> button that checks whether that device can reach the name. If it fails, the usual causes are
+      that the device can't look up <code>.local</code> names (some Android versions can't; use fix 2 there), or
+      that this PC's firewall blocks mDNS, which is UDP port 5353. With firewalld, check with
+      <code>firewall-cmd --list-all</code>; if it is blocked, allow it with
+      <code>sudo firewall-cmd --permanent --add-service=mdns</code> then <code>sudo firewall-cmd --reload</code>.</p>
     <p><b>2. Reserve this IP in your router.</b> In its DHCP settings, reserve <code id="ipline"></code>
       <span id="macline"></span> for this PC. This works on every device.</p>
     <p>Moving a device to a new address means pairing it once more there. The old pairing then shows under

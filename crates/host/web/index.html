@@ -63,6 +63,7 @@
     <section>
       <h3>PC address by name</h3>
       <code id="byname">…</code>
+      <button class="btn" id="copyname" hidden style="margin-top:.5rem">Copy address</button>
     </section>
     <p id="why">A home-screen app opens the address you saved. If your PC's IP address changes, that
       app stops loading. The PC's name keeps working, if this device can look it up.</p>
@@ -262,6 +263,7 @@ async function openOptions() {
   try { nameUrl = (await (await fetch('/api/address', { cache: 'no-store' })).json()).name_url; } catch { nameUrl = null; }
   $('byname').textContent = nameUrl || 'not available: this PC\'s name can\'t be used as an address';
   $('test').hidden = !nameUrl;
+  $('copyname').hidden = !nameUrl;
   if (nameUrl && sameOrigin(nameUrl, location.origin)) {
     $('result').className = 'good';
     $('result').textContent = 'You are already using the name address, so a change of IP will not break this app.';
@@ -286,10 +288,26 @@ async function testName() {
     out.className = 'bad';
     out.textContent = `This device can't reach ${nameUrl}.`;
     const help = document.createElement('p');
-    help.textContent = 'Either this device can\'t look up ".local" names (some Android versions can\'t), or the PC\'s firewall blocks name lookups. The PC\'s Sidescreen window explains both fixes, including reserving this PC\'s IP address in your router, which works on every device.';
+    help.textContent = 'Either this device can\'t look up ".local" names (some Android versions can\'t), or the PC\'s firewall blocks them. The PC\'s Sidescreen window explains both fixes, including reserving this PC\'s IP address in your router, which works on every device.';
     next.append(help);
   } finally { clearTimeout(t); }
 }
+
+async function copyName() {
+  const b = $('copyname');
+  let ok = false;
+  try { if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(nameUrl); ok = true; } } catch {}
+  if (!ok) {  // plain http has no clipboard API, so fall back to a hidden text box
+    const t = document.createElement('textarea');
+    t.value = nameUrl; t.style.cssText = 'position:fixed;opacity:0';
+    document.body.append(t); t.select(); t.setSelectionRange(0, t.value.length);
+    try { ok = document.execCommand('copy'); } catch {}
+    t.remove();
+  }
+  b.textContent = ok ? 'Copied' : 'Could not copy: select the address above';
+  setTimeout(() => { b.textContent = 'Copy address'; }, 2000);
+}
+$('copyname').addEventListener('click', copyName);
 
 $('optmain').addEventListener('click', openOptions);
 $('opt').addEventListener('click', openOptions);
