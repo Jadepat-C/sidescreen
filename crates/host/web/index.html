@@ -23,9 +23,23 @@
   #video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: contain;
     background: #000; display: none; touch-action: none; user-select: none; -webkit-user-select: none;
     -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
-  #fs { position: fixed; right: 8px; top: 8px; z-index: 11; display: none; font: 600 13px system-ui, sans-serif;
-    color: #fff; background: rgba(0,0,0,.72); border: 1px solid #555; border-radius: 6px; padding: 8px 12px; }
-  #fs.on { display: block; }
+  #hud { position: fixed; right: 8px; top: 8px; z-index: 11; display: none; gap: 8px; }
+  #hud.on { display: flex; }
+  #hud button { font: 600 13px system-ui, sans-serif; color: #fff; background: rgba(0,0,0,.72);
+    border: 1px solid #555; border-radius: 6px; padding: 8px 12px; }
+  .btn { font: inherit; color: inherit; background: #1f252d; border: 1px solid #333b45; border-radius: 8px;
+    padding: .5rem 1rem; }
+  #panel { position: fixed; inset: 0; z-index: 20; background: #0b0d10; overflow: auto;
+    padding: max(1.25rem, env(safe-area-inset-top)) 1.25rem 2rem; }
+  #panel[hidden] { display: none; }
+  #panel .sheet { max-width: 30rem; margin: 0 auto; text-align: left; display: grid; gap: .9rem; }
+  #panel h2 { margin: 0; font-size: 1.1rem; }
+  #panel h3 { margin: 0 0 .25rem; font-size: .8rem; font-weight: 600; color: #9aa0a6; text-transform: uppercase; letter-spacing: .06em; }
+  #panel code { display: block; word-break: break-all; background: #161a20; border: 1px solid #2a3038;
+    border-radius: 6px; padding: .4rem .6rem; font: 13px ui-monospace, monospace; }
+  #panel p { margin: 0; color: #9aa0a6; font-size: .9rem; }
+  #panel a { color: #8ab4f8; word-break: break-all; }
+  #result.good { color: #81c995; } #result.bad { color: #f28b82; }
   body.live #video { display: block; }
   body.live main { display: none; }
   #err { color: #f28b82; max-width: 32ch; }
@@ -38,7 +52,26 @@
 <body>
 <video id="video" autoplay muted playsinline disablepictureinpicture></video>
 <div id="stats"></div>
-<button id="fs">Fullscreen</button>
+<div id="hud"><button id="opt">Options</button><button id="fs">Fullscreen</button></div>
+<div id="panel" hidden>
+  <div class="sheet">
+    <h2>Options</h2>
+    <section>
+      <h3>This page</h3>
+      <code id="here"></code>
+    </section>
+    <section>
+      <h3>PC address by name</h3>
+      <code id="byname">…</code>
+    </section>
+    <p id="why">A home-screen app opens the address you saved. If your PC's IP address changes, that
+      app stops loading. The PC's name keeps working, if this device can look it up.</p>
+    <button class="btn" id="test">Test this device</button>
+    <div id="result" role="status"></div>
+    <div id="next"></div>
+    <button class="btn" id="close">Close</button>
+  </div>
+</div>
 <main id="root">
   <h1>Sidescreen</h1>
   <div id="body" class="state">Connecting to your PC…</div>
@@ -46,6 +79,7 @@
   <label class="state">This device is called
     <input id="name" maxlength="32" autocomplete="off">
   </label>
+  <button class="btn" id="optmain">Options</button>
 </main>
 <script>
 const $ = (id) => document.getElementById(id);
@@ -168,7 +202,7 @@ async function onOffer(sdp) {
 let hostStats = null, prev = null, statsOn = new URLSearchParams(location.search).has('stats');
 const fmt = (v, d = 0) => (v == null || Number.isNaN(v) ? '–' : Number(v).toFixed(d));
 
-function showHud() { $('stats').classList.toggle('on', statsOn); $('fs').classList.toggle('on', statsOn); }
+function showHud() { $('stats').classList.toggle('on', statsOn); $('hud').classList.toggle('on', statsOn); }
 function toggleStats() { statsOn = !statsOn; showHud(); if (!statsOn) prev = null; }
 showHud();
 $('video').addEventListener('touchstart', (e) => { if (e.touches.length === 3) { e.preventDefault(); toggleStats(); } }, { passive: false });
@@ -215,6 +249,52 @@ function onIce(m) {
   if (pc && pc.remoteDescription) pc.addIceCandidate(cand).catch(() => {});
   else pendingIce.push(cand);  // can arrive before the offer is applied
 }
+
+// ---- options: is the PC reachable by name from this device? ----
+let nameUrl = null;
+const sameOrigin = (a, b) => a.toLowerCase() === b.toLowerCase();
+
+async function openOptions() {
+  $('panel').hidden = false;
+  $('here').textContent = location.origin;
+  $('result').textContent = ''; $('result').className = ''; $('next').replaceChildren();
+  $('byname').textContent = '…'; $('test').hidden = true;
+  try { nameUrl = (await (await fetch('/api/address', { cache: 'no-store' })).json()).name_url; } catch { nameUrl = null; }
+  $('byname').textContent = nameUrl || 'not available: this PC\'s name can\'t be used as an address';
+  $('test').hidden = !nameUrl;
+  if (nameUrl && sameOrigin(nameUrl, location.origin)) {
+    $('result').className = 'good';
+    $('result').textContent = 'You are already using the name address, so a change of IP will not break this app.';
+    $('test').hidden = true;
+  }
+}
+
+async function testName() {
+  const out = $('result'), next = $('next');
+  out.className = ''; out.textContent = 'Testing…'; next.replaceChildren();
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 5000), t0 = performance.now();
+  try {
+    // no-cors: we only need to know the connection works, not to read the answer
+    await fetch(nameUrl + '/ping', { mode: 'no-cors', cache: 'no-store', signal: ctl.signal });
+    out.className = 'good';
+    out.textContent = `This device can reach ${nameUrl} (${Math.round(performance.now() - t0)} ms).`;
+    const steps = document.createElement('p');
+    steps.textContent = 'To keep your home-screen app working: open this address in the browser, add it to the Home Screen, then delete the old icon. This device must be paired once more at the new address.';
+    const a = document.createElement('a'); a.href = nameUrl; a.target = '_blank'; a.rel = 'noopener'; a.textContent = nameUrl;
+    next.append(steps, a);
+  } catch {
+    out.className = 'bad';
+    out.textContent = `This device can't reach ${nameUrl}.`;
+    const help = document.createElement('p');
+    help.textContent = 'Either this device can\'t look up ".local" names (some Android versions can\'t), or the PC\'s firewall blocks name lookups. The PC\'s Sidescreen window explains both fixes, including reserving this PC\'s IP address in your router, which works on every device.';
+    next.append(help);
+  } finally { clearTimeout(t); }
+}
+
+$('optmain').addEventListener('click', openOptions);
+$('opt').addEventListener('click', openOptions);
+$('test').addEventListener('click', testName);
+$('close').addEventListener('click', () => { $('panel').hidden = true; });
 
 // ---- input: touch, pen and mouse on the video drive the PC's monitor ----
 const video = $('video');

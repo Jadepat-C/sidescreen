@@ -39,6 +39,57 @@ struct App {
 struct Connect {
     url: String,
     qr_svg: String,
+    /// This PC's LAN address, as shown in `url`.
+    ip: String,
+    /// The same page by the PC's `<name>.local` name. It keeps working if the IP changes, as long
+    /// as the network and the device resolve mDNS names. None if the PC's name is unusable.
+    name_url: Option<String>,
+    /// Hardware address of the LAN interface, which is what a router's DHCP reservation needs.
+    mac: Option<String>,
+}
+
+/// What a device may ask: no secrets, and the address is the one it already opened.
+#[derive(Serialize)]
+struct Address {
+    name_url: Option<String>,
+}
+
+async fn address(State(app): State<App>) -> Json<Address> {
+    Json(Address { name_url: app.connect.name_url.clone() })
+}
+
+/// A device uses this to test, from its own browser, whether it can reach the PC by name.
+async fn ping() -> impl IntoResponse {
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], StatusCode::NO_CONTENT)
+}
+
+/// The PC's name as one DNS label, for its `<name>.local` address. None when it is not something
+/// a browser can use as a host name (empty, spaces, non-ASCII) or is just the default "localhost".
+fn mdns_label() -> Option<String> {
+    let raw = std::env::var("COMPUTERNAME")
+        .ok()
+        .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok())
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())?;
+    let name = raw.trim().split('.').next()?.to_string();
+    let valid = !name.is_empty()
+        && name.len() <= 63
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && !name.to_ascii_lowercase().starts_with("localhost");
+    valid.then_some(name)
+}
+
+#[cfg(target_os = "linux")]
+fn mac_of(ip: std::net::IpAddr) -> Option<String> {
+    let (iface, _) = local_ip_address::list_afinet_netifas().ok()?.into_iter().find(|(_, a)| *a == ip)?;
+    let mac = std::fs::read_to_string(format!("/sys/class/net/{iface}/address")).ok()?;
+    Some(mac.trim().to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mac_of(_ip: std::net::IpAddr) -> Option<String> {
+    None
 }
 
 #[derive(Deserialize)]
@@ -412,8 +463,10 @@ async fn main() -> anyhow::Result<()> {
     let port: u16 = std::env::var("SIDESCREEN_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(3070);
     stream::init()?;
     let backend = make_backend();
-    let lan = local_ip_address::local_ip().map(|ip| ip.to_string()).unwrap_or_else(|_| "localhost".into());
+    let lan_ip = local_ip_address::local_ip().ok();
+    let lan = lan_ip.map(|ip| ip.to_string()).unwrap_or_else(|| "localhost".into());
     let url = format!("http://{lan}:{port}");
+    let name_url = mdns_label().map(|n| format!("http://{n}.local:{port}"));
     let qr = qrcode::QrCode::new(url.as_bytes()).ok();
     let connect = Arc::new(Connect {
         qr_svg: qr
@@ -426,6 +479,9 @@ async fn main() -> anyhow::Result<()> {
             })
             .unwrap_or_default(),
         url: url.clone(),
+        ip: lan.clone(),
+        name_url: name_url.clone(),
+        mac: lan_ip.and_then(mac_of),
     });
     let app_state = App {
         reg: Arc::new(Mutex::new(Registry::load())),
@@ -438,6 +494,8 @@ async fn main() -> anyhow::Result<()> {
         .route("/", get(client_page))
         .route("/ws", get(ws_handler))
         .route("/admin", get(admin_page))
+        .route("/ping", get(ping))
+        .route("/api/address", get(address))
         .route("/api/info", get(connect_info))
         .route("/api/devices", get(list_devices))
         .route("/api/devices/{id}/pair", post(pair_device))
@@ -453,6 +511,9 @@ async fn main() -> anyhow::Result<()> {
     println!("\nOpen this on your phone/tablet (same Wi-Fi):\n  {url}\n");
     if let Some(qr) = &qr {
         println!("{}", qr.render::<qrcode::render::unicode::Dense1x2>().quiet_zone(true).build());
+    }
+    if let Some(n) = &name_url {
+        println!("By name, which keeps working if this PC's IP changes (if your devices can resolve .local):\n  {n}\n");
     }
     println!("Pair devices on this PC at: http://localhost:{port}/admin\n");
 

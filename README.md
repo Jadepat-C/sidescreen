@@ -17,7 +17,9 @@ See [Known limits](#known-limits).
 4. A new monitor appears next to your main one, and its picture streams to the
    device. The device remembers the pairing, so next time it just reconnects.
 
-Several devices can be connected at once. Each gets its own monitor.
+Several devices can be connected at once. Each gets its own monitor. **Unpair** on the admin page
+revokes a device and closes its monitor at once. Devices that are paired but not connected are listed
+too, so a lost phone can be forgotten.
 
 The admin page (also shown by the app window) is only reachable from the PC itself. Devices on the network can
 open the client page and ask to pair, and nothing more.
@@ -88,6 +90,13 @@ Then **log out and back in once**. Without it everything else still works, and t
 Windows section of the admin page tells you the extension is missing. Details are in
 [docs/gnome-extension.md](docs/gnome-extension.md).
 
+### If you added the page to your Home Screen
+
+The icon opens the address you saved, which breaks if the PC's IP changes. The page's **Options**
+button tests whether the device can reach the PC by its `.local` name instead, which survives an IP
+change. See [docs/stable-address.md](docs/stable-address.md), including the firewall step Fedora needs
+and the router-reservation alternative.
+
 ## Settings
 
 Environment variables, set on the same line as the command:
@@ -98,8 +107,7 @@ Environment variables, set on the same line as the command:
 | `SIDESCREEN_MAX_MPIXELS` | `1.0` | Largest picture sent to a device, in megapixels. The phone or tablet's decoder is usually the limit. Bigger is sharper but can lag. |
 
 Paired devices are stored in `~/.config/sidescreen/devices.json`, one line per
-device (its secret token and its name). To unpair one, stop `sidescreen`, delete
-that line, and start it again.
+device (its secret token and its name). Unpair or forget them from the admin page.
 
 ## Build from source
 

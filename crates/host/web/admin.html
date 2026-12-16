@@ -31,6 +31,11 @@
   .qr { width: 132px; height: 132px; flex: none; background: #fff; border-radius: .5rem; overflow: hidden; }
   .qr svg { width: 100%; height: 100%; display: block; }
   .url { font-size: 1.15rem; word-break: break-all; }
+  details.stable { margin: -.5rem 0 1.5rem; color: #9aa0a6; }
+  details.stable summary { cursor: pointer; color: #8ab4f8; }
+  details.stable p { margin: .5rem 0; }
+  details.stable code { background: #161a20; border: 1px solid #2a3038; border-radius: 6px; padding: .1rem .4rem;
+    font: 13px ui-monospace, monospace; color: #e8eaed; user-select: all; }
   .note { color: #f28b82; font-size: .85rem; white-space: pre-wrap; margin: 0 0 .75rem; }
 </style>
 </head>
@@ -44,6 +49,20 @@
       <p><a id="url" class="url" href="#"></a> <button id="copy" type="button">Copy</button></p>
     </div>
   </section>
+  <details id="stable" class="stable" hidden>
+    <summary>Keep the address working if this PC's IP changes</summary>
+    <p>This PC gets its address from your router, so it can change. A phone's home-screen app then stops
+      loading. Two fixes; either is enough.</p>
+    <p><b>1. Use the PC's name.</b> <span id="nameline"></span> Open <i>Options</i> on a device, which has a
+      <i>Test</i> button that checks whether that device can reach the name. If it can't, allow name lookups
+      (mDNS) through this PC's firewall. On Fedora and other firewalld systems:
+      <code>sudo firewall-cmd --permanent --add-service=mdns</code> then <code>sudo firewall-cmd --reload</code>.
+      Some Android versions can't look up <code>.local</code> names at all; use fix 2 there.</p>
+    <p><b>2. Reserve this IP in your router.</b> In its DHCP settings, reserve <code id="ipline"></code>
+      <span id="macline"></span> for this PC. This works on every device.</p>
+    <p>Moving a device to a new address means pairing it once more there. The old pairing then shows under
+      <i>Paired, not connected</i>, where you can forget it.</p>
+  </details>
   <h1>Devices</h1>
   <p class="hint">Phones and tablets with the Sidescreen page open on this network appear here.</p>
   <ul id="list"></ul>
@@ -66,6 +85,17 @@ fetch('/api/info').then(r => r.json()).then(i => {
   const a = document.getElementById('url'); a.textContent = i.url; a.href = i.url;
   document.getElementById('copy').onclick = () => navigator.clipboard.writeText(i.url);
   document.getElementById('connect').hidden = false;
+  document.getElementById('ipline').textContent = i.ip;
+  if (i.mac) document.getElementById('macline').innerHTML = '(hardware address <code></code>)';
+  if (i.mac) document.querySelector('#macline code').textContent = i.mac;
+  const nl = document.getElementById('nameline');
+  if (i.name_url) {
+    const a = document.createElement('a'); a.href = i.name_url; a.textContent = i.name_url;
+    nl.append(a, '. ');
+  } else {
+    nl.textContent = "This PC's name can't be used as an address, so use fix 2. ";
+  }
+  document.getElementById('stable').hidden = false;
 }).catch(() => {});
 const list = document.getElementById('list');
 const empty = document.getElementById('empty');
