@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Sidescreen
+GenericName=Wireless extra monitor
+Comment=Use a phone or tablet as a wireless extra monitor
+Exec=sidescreen-admin
+Icon=sidescreen
+Terminal=false
+Categories=Utility;
+Keywords=monitor;display;tablet;phone;second screen;
+StartupWMClass=sidescreen
+Actions=quit;
+
+[Desktop Action quit]
+Name=Quit Sidescreen
+Exec=sidescreen-admin --quit

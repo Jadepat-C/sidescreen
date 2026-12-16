@@ -19,7 +19,7 @@ See [Known limits](#known-limits).
 
 Several devices can be connected at once. Each gets its own monitor.
 
-The admin page is only reachable from the PC itself. Devices on the network can
+The admin page (also shown by the app window) is only reachable from the PC itself. Devices on the network can
 open the client page and ask to pair, and nothing more.
 
 ## Requirements (Linux)
@@ -39,6 +39,24 @@ open the client page and ask to pair, and nothing more.
 * A phone or tablet on the same network with a current browser that plays H.264
   over WebRTC. Tested with Chromium on the PC. The author also tried it on a real
   phone; iPhone/iPad Safari has not been tried.
+
+## Install as an app (Fedora RPM)
+
+`scripts/build-rpm.sh` builds an RPM (it needs `cargo install cargo-generate-rpm`).
+Installing it gives you a **Sidescreen** entry in the app menu:
+
+```
+sudo dnf install ./dist/sidescreen-*.rpm
+```
+
+Open Sidescreen from the menu. It starts the host in the background and opens the
+admin in its own window, with the QR code and address for your phone at the top.
+Closing the window leaves the host running so devices stay connected; use the menu
+entry's **Quit Sidescreen** action to stop it. Logs: `journalctl --user -u sidescreen`.
+
+The package pulls in the GStreamer plugins it needs, including the x264 encoder from
+RPM Fusion. It also installs the GNOME extension; enable it once with
+`gnome-extensions enable sidescreen@local` and log out and in.
 
 ## Run it
 

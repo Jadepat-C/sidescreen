@@ -1,0 +1,77 @@
+#!/bin/bash
+# Sidescreen app launcher: starts the host in the background if it is not running,
+# then opens the admin page in its own window (no tabs, no address bar).
+#
+#   sidescreen-admin           start the host if needed and open the admin window
+#   sidescreen-admin --quit    stop the host (devices disconnect, monitors go away)
+#
+# The host keeps running after the window is closed, so paired devices stay connected.
+# Closing the window is not quitting; use --quit (the "Quit Sidescreen" menu action).
+# Logs: journalctl --user -u sidescreen
+#
+# SIDESCREEN_PORT changes the port. SIDESCREEN_BROWSER names a command to open the
+# admin URL with instead of the automatic window.
+set -u
+port=${SIDESCREEN_PORT:-3070}
+unit=sidescreen
+[ "$port" = 3070 ] || unit="sidescreen-$port"
+url="http://localhost:$port/admin"
+
+listening() { (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; }
+fail() {
+    echo "sidescreen: $1" >&2
+    command -v notify-send >/dev/null && notify-send -i sidescreen "Sidescreen" "$1"
+    exit 1
+}
+
+if [ "${1:-}" = "--quit" ]; then
+    systemctl --user stop "$unit" 2>/dev/null
+    exit 0
+fi
+
+if ! listening; then
+    host=$(command -v sidescreen) || fail "the sidescreen program is not installed"
+    systemd-run --user --unit="$unit" --collect --quiet \
+        --setenv=SIDESCREEN_PORT="$port" "$host" \
+        || fail "could not start the host (see: journalctl --user -u $unit)"
+    for _ in $(seq 1 50); do
+        listening && break
+        sleep 0.2
+    done
+    listening || fail "the host did not come up (see: journalctl --user -u $unit)"
+fi
+
+if [ -n "${SIDESCREEN_BROWSER:-}" ]; then
+    exec $SIDESCREEN_BROWSER "$url"
+fi
+# Chromium on Wayland ignores --class and names an app window "<browser>-<host>__<path>-<profile>",
+# so GNOME only pairs the window with the Sidescreen menu entry (name and icon in the dock)
+# if the entry carries that exact name. It depends on the browser, so write a per-user copy
+# of the entry with the right one.
+match_window_class() {
+    local system=/usr/share/applications/sidescreen.desktop
+    local mine="${XDG_DATA_HOME:-$HOME/.local/share}/applications/sidescreen.desktop"
+    local class="$1-localhost__admin-Default"
+    [ -r "$system" ] || return 0
+    grep -qx "StartupWMClass=$class" "$mine" 2>/dev/null && return 0
+    mkdir -p "$(dirname "$mine")"
+    sed "s/^StartupWMClass=.*/StartupWMClass=$class/" "$system" > "$mine"
+}
+
+for b in brave-browser google-chrome-stable google-chrome chromium-browser chromium \
+         microsoft-edge-stable microsoft-edge; do
+    if command -v "$b" >/dev/null; then
+        case "$b" in
+            brave-browser) match_window_class brave ;;
+            google-chrome*) match_window_class chrome ;;
+            chromium*) match_window_class chromium ;;
+            microsoft-edge*) match_window_class msedge ;;
+        esac
+        # Own profile so this is a separate window that never touches your browsing session.
+        exec "$b" --app="$url" --class=sidescreen \
+            --user-data-dir="${XDG_DATA_HOME:-$HOME/.local/share}/sidescreen/browser" \
+            --no-first-run --no-default-browser-check
+    fi
+done
+# No Chromium-based browser: fall back to a normal tab.
+exec xdg-open "$url"

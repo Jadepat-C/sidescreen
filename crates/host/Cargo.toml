@@ -31,3 +31,47 @@ sidescreen-backend-linux = { path = "../backend-linux" }
 
 [target.'cfg(windows)'.dependencies]
 sidescreen-backend-windows = { path = "../backend-windows" }
+
+# Settings for `cargo generate-rpm` (see scripts/build-rpm.sh). Asset paths are relative
+# to the repository root.
+[package.metadata.generate-rpm]
+name = "sidescreen"
+summary = "Use a phone or tablet as a wireless extra monitor"
+description = """\
+Sidescreen turns a phone or tablet into a wireless extra monitor for this PC, a bit
+like Sidecar on macOS. Open the Sidescreen app, scan the QR code with the device,
+approve it with a 4-digit code, and the PC gets a new monitor sized to the device.
+Windows can be sent to it from the app. Touch on the device controls the PC.
+
+This build supports GNOME on Wayland. The window picker needs the bundled GNOME
+Shell extension, which must be enabled once and needs a new login."""
+license = "MIT"
+url = "https://github.com/Jadepat-C/sidescreen"
+assets = [
+  { source = "target/release/sidescreen", dest = "/usr/bin/sidescreen", mode = "755" },
+  { source = "packaging/sidescreen-admin", dest = "/usr/bin/sidescreen-admin", mode = "755" },
+  { source = "packaging/sidescreen.desktop", dest = "/usr/share/applications/sidescreen.desktop", mode = "644" },
+  { source = "packaging/sidescreen.svg", dest = "/usr/share/icons/hicolor/scalable/apps/sidescreen.svg", mode = "644" },
+  { source = "extensions/gnome/sidescreen@local/extension.js", dest = "/usr/share/gnome-shell/extensions/sidescreen@local/extension.js", mode = "644" },
+  { source = "extensions/gnome/sidescreen@local/metadata.json", dest = "/usr/share/gnome-shell/extensions/sidescreen@local/metadata.json", mode = "644" },
+  { source = "README.md", dest = "/usr/share/doc/sidescreen/README.md", mode = "644", doc = true },
+  { source = "docs/gnome-extension.md", dest = "/usr/share/doc/sidescreen/gnome-extension.md", mode = "644", doc = true },
+  { source = "docs/windows.md", dest = "/usr/share/doc/sidescreen/windows.md", mode = "644", doc = true },
+  { source = "LICENSE", dest = "/usr/share/licenses/sidescreen/LICENSE", mode = "644", license = true },
+]
+post_install_script = """\
+echo "Sidescreen installed. For the window picker, run as your user:"
+echo "  gnome-extensions enable sidescreen@local"
+echo "then log out and back in once." """
+
+[package.metadata.generate-rpm.requires]
+bash = "*"
+systemd = "*"
+pipewire = "*"
+gstreamer1-plugins-base = "*"
+gstreamer1-plugins-good = "*"
+gstreamer1-plugins-bad-free = "*"
+# x264 H.264 encoder: on Fedora this comes from RPM Fusion (free).
+gstreamer1-plugins-ugly = "*"
+pipewire-gstreamer = "*"
+libnice-gstreamer1 = "*"

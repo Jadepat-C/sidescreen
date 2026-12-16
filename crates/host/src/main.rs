@@ -30,6 +30,15 @@ struct App {
     backend: Option<Arc<dyn DisplayBackend>>,
     /// Device id -> the monitor it is streaming. Lets the admin send windows to a device.
     streaming: Arc<std::sync::Mutex<HashMap<u64, DisplayId>>>,
+    /// Address a phone or tablet opens, and its QR code as SVG, so the admin page can
+    /// show them without anyone reading a terminal.
+    connect: Arc<Connect>,
+}
+
+#[derive(Serialize, Clone)]
+struct Connect {
+    url: String,
+    qr_svg: String,
 }
 
 #[derive(Deserialize)]
@@ -79,6 +88,14 @@ async fn client_page() -> Html<&'static str> {
 async fn admin_page(ConnectInfo(addr): ConnectInfo<SocketAddr>) -> Result<Html<&'static str>, Response> {
     require_local(addr)?;
     Ok(Html(ADMIN_HTML))
+}
+
+async fn connect_info(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(app): State<App>,
+) -> Result<Json<Connect>, Response> {
+    require_local(addr)?;
+    Ok(Json((*app.connect).clone()))
 }
 
 #[derive(Serialize)]
@@ -353,12 +370,33 @@ async fn main() -> anyhow::Result<()> {
     let port: u16 = std::env::var("SIDESCREEN_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(3070);
     stream::init()?;
     let backend = make_backend();
-    let app_state = App { reg: Arc::new(Mutex::new(Registry::load())), backend, streaming: Default::default() };
+    let lan = local_ip_address::local_ip().map(|ip| ip.to_string()).unwrap_or_else(|_| "localhost".into());
+    let url = format!("http://{lan}:{port}");
+    let qr = qrcode::QrCode::new(url.as_bytes()).ok();
+    let connect = Arc::new(Connect {
+        qr_svg: qr
+            .as_ref()
+            .map(|q| {
+                q.render::<qrcode::render::svg::Color>()
+                    .min_dimensions(176, 176)
+                    .quiet_zone(true)
+                    .build()
+            })
+            .unwrap_or_default(),
+        url: url.clone(),
+    });
+    let app_state = App {
+        reg: Arc::new(Mutex::new(Registry::load())),
+        backend,
+        streaming: Default::default(),
+        connect,
+    };
 
     let router = Router::new()
         .route("/", get(client_page))
         .route("/ws", get(ws_handler))
         .route("/admin", get(admin_page))
+        .route("/api/info", get(connect_info))
         .route("/api/devices", get(list_devices))
         .route("/api/devices/{id}/pair", post(pair_device))
         .route("/api/devices/{id}/confirm", post(confirm_device))
@@ -368,10 +406,8 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
 
-    let lan = local_ip_address::local_ip().map(|ip| ip.to_string()).unwrap_or_else(|_| "localhost".into());
-    let url = format!("http://{lan}:{port}");
     println!("\nOpen this on your phone/tablet (same Wi-Fi):\n  {url}\n");
-    if let Ok(qr) = qrcode::QrCode::new(url.as_bytes()) {
+    if let Some(qr) = &qr {
         println!("{}", qr.render::<qrcode::render::unicode::Dense1x2>().quiet_zone(true).build());
     }
     println!("Pair devices on this PC at: http://localhost:{port}/admin\n");
