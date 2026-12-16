@@ -1510,7 +1510,7 @@ dependencies = [
 
 [[package]]
 name = "sidescreen-backend-linux"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -1522,7 +1522,7 @@ dependencies = [
 
 [[package]]
 name = "sidescreen-backend-windows"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "sidescreen-display",
@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "sidescreen-display"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -1540,7 +1540,7 @@ dependencies = [
 
 [[package]]
 name = "sidescreen-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",

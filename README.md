@@ -4,7 +4,7 @@ Use a phone or tablet as a wireless extra monitor for your PC, a bit like Sideca
 on macOS. The PC makes a real extra monitor for each device, sized to that
 device's screen. You drag windows onto it, and touch on the device controls the PC.
 
-**Status: v0.1.0, first release.** It works on Linux (GNOME on Wayland). The
+**Status: v0.1.1, early release.** It works on Linux (GNOME on Wayland). The
 Windows code is written but has never been run, so treat it as unfinished.
 See [Known limits](#known-limits).
 
@@ -42,11 +42,13 @@ open the client page and ask to pair, and nothing more.
 
 ## Install as an app (Fedora RPM)
 
-`scripts/build-rpm.sh` builds an RPM (it needs `cargo install cargo-generate-rpm`).
+Each release includes an RPM. To build it yourself, install the tool once with
+`cargo install cargo-generate-rpm` (it lands in `~/.cargo/bin`, so add that to your
+`PATH`), then run `scripts/build-rpm.sh`; the package is written to `dist/`.
 Installing it gives you a **Sidescreen** entry in the app menu:
 
 ```
-sudo dnf install ./dist/sidescreen-*.rpm
+sudo dnf install ./sidescreen-0.1.1-1.x86_64.rpm
 ```
 
 Open Sidescreen from the menu. It starts the host in the background and opens the
@@ -60,12 +62,12 @@ RPM Fusion. It also installs the GNOME extension; enable it once with
 
 ## Run it
 
-Download `sidescreen-0.1.0-linux-x86_64.tar.gz` from the
+Download `sidescreen-0.1.1-linux-x86_64.tar.gz` from the
 [releases page](https://github.com/Jadepat-C/sidescreen/releases), then:
 
 ```
-tar xzf sidescreen-0.1.0-linux-x86_64.tar.gz
-cd sidescreen-0.1.0-linux-x86_64
+tar xzf sidescreen-0.1.1-linux-x86_64.tar.gz
+cd sidescreen-0.1.1-linux-x86_64
 ./sidescreen
 ```
 
